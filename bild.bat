@@ -44,6 +44,7 @@ g++ -std=c++17 -O3 -fno-ident -fvisibility=hidden ^
     -ffunction-sections -fdata-sections ^
     %LANG_DEF% ^
     -mwindows -municode ^
+    -Wl,-Bstatic -lpthread -Wl,-Bdynamic ^
     -static-libgcc -static-libstdc++ ^
     "main.cpp" %RES_OBJ% -o "%OUT_EXE%" ^
     -Wl,--gc-sections -Wl,--strip-all -Wl,--dynamicbase -Wl,--nxcompat -s ^
