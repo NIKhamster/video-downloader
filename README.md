@@ -12,7 +12,7 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 ![Release](https://img.shields.io/badge/Release-v1.0-76B900?style=flat-square)
 
 ## Preview
-![Main Window](assets/screenshot-main.png)
+![Main Window](assets/screenshot.png)
 
 ## Features
 - Fetch video metadata, preview thumbnails, available resolutions, and audio bitrates
