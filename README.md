@@ -3,8 +3,8 @@
 Minimalist dark-themed video and audio downloader built with C++17, Win32, and GDI+ on top of `yt-dlp` and `ffmpeg`.
 
 ## Downloads
-- [v1.0 (English) — `VideoDownloader_EN.exe`](https://github.com/NIKhamster/video-downloader/releases/tag/v1.0-en)
-- [v1.0 (Russian) — `VideoDownloader_RU.exe`](https://github.com/NIKhamster/video-downloader/releases/tag/v1.0-ru)
+- [v1.0 (English) — VideoDownloader_EN.exe](https://github.com/NIKhamster/video-downloader/releases/tag/v1.0-en)
+- [v1.0 (Russian) — VideoDownloader_RU.exe](https://github.com/NIKhamster/video-downloader/releases/tag/v1.0-ru)
 
 ## Features
 - Fetch video metadata, preview thumbnails, available resolutions, and audio bitrates
