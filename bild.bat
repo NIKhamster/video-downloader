@@ -21,7 +21,7 @@ if exist resources.rc (
   set RES=
 )
 
-g++ -m64 -std=c++17 -O3 %D% -mwindows -municode -static -static-libgcc -static-libstdc++ main.cpp %RES% -o %OUT% -Wl,-Bstatic -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -Wl,-Bdynamic -s -lgdiplus -lcomctl32 -lole32 -lshell32 -luuid -ldwmapi -lwininet
+g++ -m64 -std=c++17 -O3 %D% -mwindows -municode -static -static-libgcc -static-libstdc++ main.cpp %RES% -o %OUT% -Wl,-Bstatic -lpthread -Wl,-Bdynamic -s -lgdiplus -lcomctl32 -lole32 -lshell32 -luuid -ldwmapi -lwininet
 set BUILD_ERR=%errorlevel%
 
 if exist resources.o del /q resources.o
