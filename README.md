@@ -10,8 +10,8 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 
 ## Build
 1. Install MinGW-w64 (`g++` and `windres`) on Windows.
-2. Run `bild.bat` and choose `1` for English (`VideoDownloader_EN.exe`) or `2` for Russian (`VideoDownloader_RU.exe`).
-3. Place `yt-dlp.exe` and `ffmpeg.exe` in the same folder next to the built `.exe` — `yt-dlp` fetches media/metadata and `ffmpeg` merges streams or converts audio (`mp3`, `ogg`, `wav`).
+2. Put `yt-dlp.exe` and `ffmpeg.exe` in the project folder next to `resources.rc` before building — `windres` embeds both binaries into the executable (`RCDATA`), and at runtime the app extracts them automatically so the built `.exe` can run standalone in its own folder.
+3. Run `bild.bat` and choose `1` for English (`VideoDownloader_EN.exe`) or `2` for Russian (`VideoDownloader_RU.exe`).
 
 ## Author & License
 Created by **NIKhamster** ([GitHub](https://github.com/NIKhamster)).  
