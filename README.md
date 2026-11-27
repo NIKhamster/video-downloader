@@ -7,7 +7,7 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 <br clear="left" />
 
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square)
-![Platform](https://img.shields.io/badge/Platform-Windows-181A1F?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-181A1F?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-76B900?style=flat-square)
 ![Release](https://img.shields.io/badge/Release-v1.0-76B900?style=flat-square)
 
@@ -18,12 +18,12 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 - Fetch video metadata, preview thumbnails, available resolutions, and audio bitrates
 - Download video (`mp4`, `mkv`, `webm`) or extract audio (`mp3`, `ogg`, `wav`)
 - Queue system with progress tracking, stream merging status, and automatic filename numbering
-- English and Russian build variants (`EN` / `RU`)
+- English and Russian `x64` builds (`VideoDownloader_EN_x64.exe` / `VideoDownloader_RU_x64.exe`)
 
 ## Build
-1. Install MinGW-w64 (`g++` and `windres`) on Windows.
+1. Install 64-bit MinGW-w64 (`g++` and `windres`) on Windows.
 2. Put `yt-dlp.exe` and `ffmpeg.exe` in the project folder next to `resources.rc` before building — `windres` embeds both binaries into the executable (`RCDATA`), and at runtime the app extracts them automatically so the built `.exe` can run standalone in its own folder.
-3. Run `bild.bat` and choose `1` for English (`VideoDownloader_EN.exe`) or `2` for Russian (`VideoDownloader_RU.exe`).
+3. Run `bild.bat` and choose `1` for English (`VideoDownloader_EN_x64.exe`) or `2` for Russian (`VideoDownloader_RU_x64.exe`).
 
 ## Author & License
 Created by **NIKhamster** ([GitHub](https://github.com/NIKhamster)).  
