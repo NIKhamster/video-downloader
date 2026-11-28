@@ -20,7 +20,9 @@ if exist resources.rc (
   set RES=resources.o
 )
 
-g++ -m64 -std=c++17 -O3 %D% -mwindows -municode -static-libgcc main.cpp %RES% -o %OUT% -Wl,-Bstatic -l:libstdc++.a -lpthread -Wl,-Bdynamic -s -lgdiplus -lcomctl32 -lole32 -lshell32 -luuid -ldwmapi -lwininet
+set SRC=main.cpp ui.cpp theme.cpp downloader.cpp
+
+g++ -m64 -std=c++17 -O3 %D% -mwindows -municode -static-libgcc %SRC% %RES% -o %OUT% -Wl,-Bstatic -l:libstdc++.a -lpthread -Wl,-Bdynamic -s -lgdiplus -lcomctl32 -lole32 -lshell32 -luuid -ldwmapi -lwininet
 set BUILD_ERR=%errorlevel%
 
 if exist resources.o del /q resources.o
