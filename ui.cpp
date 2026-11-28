@@ -58,13 +58,13 @@ HBRUSH s_brushMenu = nullptr;
 Gdiplus::Image* s_previewImg = nullptr;
 IStream* s_previewStream = nullptr;
 
-const wchar_t* kDefaultPlatform = TR(L"SOURCE: —", L"ИСТОЧНИК: —");
-const wchar_t* kDefaultTitle = TR(L"Paste a link and click \"Fetch Info\"", L"Вставь ссылку и нажми «Получить инфо»");
+const wchar_t* kDefaultPlatform = TR(L"SOURCE: -", L"ИСТОЧНИК: -");
+const wchar_t* kDefaultTitle = TR(L"Paste a link and click \"Fetch Info\"", L"Вставь ссылку и нажми <<Получить инфо>>");
 
 std::wstring s_metaPlatform = kDefaultPlatform;
 std::wstring s_metaTitle = kDefaultTitle;
-std::wstring s_metaAuthor = TR(L"Author: —", L"Автор: —");
-std::wstring s_metaDuration = L"—";
+std::wstring s_metaAuthor = TR(L"Author: -", L"Автор: -");
+std::wstring s_metaDuration = L"-";
 
 std::wstring s_lastFetchedTitle;
 std::wstring s_lastFetchedUploader;
@@ -73,6 +73,9 @@ std::vector<BYTE> s_lastFetchedThumb;
 
 std::vector<QualityOption> s_videoQualities;
 std::vector<QualityOption> s_audioQualities;
+
+const wchar_t* kUrlYtDlp = L"https://github.com/yt-dlp/yt-dlp/releases/latest";
+const wchar_t* kUrlFfmpeg = L"https://www.gyan.dev/ffmpeg/builds/";
 
 std::wstring get_window_wstr(HWND h) {
     int len = GetWindowTextLengthW(h);
@@ -160,8 +163,8 @@ void reset_right_panel_to_start() {
     s_loadedUrl.clear();
     s_metaPlatform = kDefaultPlatform;
     s_metaTitle = kDefaultTitle;
-    s_metaAuthor = TR(L"Author: —", L"Автор: —");
-    s_metaDuration = L"—";
+    s_metaAuthor = TR(L"Author: -", L"Автор: -");
+    s_metaDuration = L"-";
     populate_mode_options(false);
     sync_options_enabled_state();
 }
@@ -297,7 +300,7 @@ void trigger_fetch_metadata() {
     s_metaPlatform = TR(L"SOURCE: ", L"ИСТОЧНИК: ") + url.substr(0, std::min<size_t>(url.size(), 40));
     s_metaTitle = TR(L"Fetching video info...", L"Подгрузка данных о видео...");
     s_metaAuthor = TR(L"Please wait...", L"Подожди пару секунд...");
-    s_metaDuration = L"—";
+    s_metaDuration = L"-";
     InvalidateRect(g_hwnd, nullptr, FALSE);
 
     start_fetch_metadata(url);
@@ -305,7 +308,7 @@ void trigger_fetch_metadata() {
 
 void trigger_enqueue_download() {
     if (!s_metaLoaded || g_fetchingMeta.load()) {
-        MessageBoxW(g_hwnd, TR(L"Click \"Fetch Info\" first.", L"Сначала нажми «Получить инфо»."), L"Video Downloader", MB_ICONINFORMATION);
+        MessageBoxW(g_hwnd, TR(L"Click \"Fetch Info\" first.", L"Сначала нажми <<Получить инфо>>."), L"Video Downloader", MB_ICONINFORMATION);
         return;
     }
 
@@ -384,6 +387,32 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_appIconSm) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_appIconSm));
             return 0;
         }
+        case WM_SETCURSOR: {
+            if (reinterpret_cast<HWND>(wParam) == hwnd && LOWORD(lParam) == HTCLIENT && data) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (PtInRect(&data->ytdlpLinkRect, pt) || PtInRect(&data->ffmpegLinkRect, pt)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN: {
+            if (data) {
+                POINT pt{LOWORD(lParam), HIWORD(lParam)};
+                if (PtInRect(&data->ytdlpLinkRect, pt)) {
+                    ShellExecuteW(hwnd, L"open", kUrlYtDlp, nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+                if (PtInRect(&data->ffmpegLinkRect, pt)) {
+                    ShellExecuteW(hwnd, L"open", kUrlFfmpeg, nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+            }
+            break;
+        }
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
@@ -410,14 +439,16 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             draw_flat_box(g, boxR, UiColor::Panel(), UiColor::Border());
             g.SetClip(boxR);
 
-            float thumbH = sf(180.0f);
+            float thumbH = sf(160.0f);
             Gdiplus::RectF thumbSlot(innerX, pad + sf(12.0f), innerW, thumbH);
 
             Gdiplus::FontFamily ff(L"Segoe UI");
             Gdiplus::Font fTitle(&ff, 9.8f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
             Gdiplus::Font fMeta(&ff, 8.8f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+            Gdiplus::Font fLink(&ff, 8.8f, Gdiplus::FontStyleUnderline, Gdiplus::UnitPoint);
             Gdiplus::SolidBrush brWhite(UiColor::TextMain());
             Gdiplus::SolidBrush brSub(UiColor::TextMuted());
+            Gdiplus::SolidBrush brLink(UiColor::Accent());
 
             if (data && data->img && data->img->GetLastStatus() == Gdiplus::Ok) {
                 draw_image_aspect_fit(g, data->img, thumbSlot);
@@ -437,37 +468,57 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 Gdiplus::StringFormat wrapLine;
                 wrapLine.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
-                float y = thumbSlot.GetBottom() + sf(14.0f);
+                float y = thumbSlot.GetBottom() + sf(12.0f);
                 g.DrawString(data->task.title.c_str(), -1, &fTitle,
-                             Gdiplus::RectF(innerX, y, innerW, sf(44.0f)), &wrapLine, &brWhite);
+                             Gdiplus::RectF(innerX, y, innerW, sf(42.0f)), &wrapLine, &brWhite);
 
-                y += sf(50.0f);
-                std::wstring authLine = TR(L"Author: ", L"Автор: ") + (data->task.uploader.empty() ? L"—" : data->task.uploader);
+                y += sf(46.0f);
+                std::wstring authLine = TR(L"Author: ", L"Автор: ") + (data->task.uploader.empty() ? L"-" : data->task.uploader);
                 g.DrawString(authLine.c_str(), -1, &fMeta,
-                             Gdiplus::RectF(innerX, y, innerW, sf(22.0f)), &singleLine, &brSub);
+                             Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
-                y += sf(26.0f);
-                std::wstring durLine = TR(L"Duration: ", L"Длительность: ") + (data->task.duration.empty() ? L"—" : data->task.duration);
+                y += sf(24.0f);
+                std::wstring durLine = TR(L"Duration: ", L"Длительность: ") + (data->task.duration.empty() ? L"-" : data->task.duration);
                 g.DrawString(durLine.c_str(), -1, &fMeta,
-                             Gdiplus::RectF(innerX, y, innerW, sf(22.0f)), &singleLine, &brSub);
+                             Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
-                y += sf(26.0f);
+                y += sf(24.0f);
                 std::wstring kindLine = TR(L"Settings: ", L"Параметры: ") + data->task.kindLabel +
-                                        TR(L"   •   Progress: ", L"   •   Прогресс: ") + std::to_wstring(data->task.percent) + L"%";
+                                        TR(L"   -   Progress: ", L"   -   Прогресс: ") + std::to_wstring(data->task.percent) + L"%";
                 g.DrawString(kindLine.c_str(), -1, &fMeta,
-                             Gdiplus::RectF(innerX, y, innerW, sf(22.0f)), &singleLine, &brSub);
+                             Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
-                y += sf(26.0f);
+                y += sf(24.0f);
                 g.DrawString(data->task.status.c_str(), -1, &fMeta,
-                             Gdiplus::RectF(innerX, y, innerW, sf(22.0f)), &singleLine, &brSub);
+                             Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
-                y += sf(26.0f);
+                y += sf(24.0f);
                 g.DrawString((TR(L"Folder: ", L"Папка: ") + data->task.saveDir).c_str(), -1, &fMeta,
-                             Gdiplus::RectF(innerX, y, innerW, sf(22.0f)), &singleLine, &brSub);
+                             Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
+
+                y += sf(24.0f);
+                g.DrawString(TR(L"By NIKhamster (github.com/NIKhamster)", L"Автор: NIKhamster (github.com/NIKhamster)"), -1, &fMeta,
+                             Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
                 y += sf(26.0f);
-                g.DrawString(TR(L"By NIKhamster (github.com/NIKhamster)", L"Автор: NIKhamster (github.com/NIKhamster)"), -1, &fMeta,
-                             Gdiplus::RectF(innerX, y, innerW, sf(22.0f)), &singleLine, &brSub);
+                Gdiplus::RectF rYt(innerX, y, innerW, sf(20.0f));
+                g.DrawString(TR(L"Official yt-dlp releases", L"Официальный yt-dlp (GitHub)"), -1, &fLink, rYt, &singleLine, &brLink);
+                data->ytdlpLinkRect = RECT{
+                    static_cast<LONG>(rYt.X),
+                    static_cast<LONG>(rYt.Y),
+                    static_cast<LONG>(rYt.GetRight()),
+                    static_cast<LONG>(rYt.GetBottom())
+                };
+
+                y += sf(22.0f);
+                Gdiplus::RectF rFf(innerX, y, innerW, sf(20.0f));
+                g.DrawString(TR(L"Official ffmpeg builds", L"Официальный ffmpeg (Windows)"), -1, &fLink, rFf, &singleLine, &brLink);
+                data->ffmpegLinkRect = RECT{
+                    static_cast<LONG>(rFf.X),
+                    static_cast<LONG>(rFf.Y),
+                    static_cast<LONG>(rFf.GetRight()),
+                    static_cast<LONG>(rFf.GetBottom())
+                };
             }
 
             g.ResetClip();
@@ -519,7 +570,7 @@ void open_task_details_window(const QueueTask& task) {
     payload->task = task;
 
     int pw = MulDiv(460, static_cast<int>(g_dpi), 96);
-    int ph = MulDiv(520, static_cast<int>(g_dpi), 96);
+    int ph = MulDiv(540, static_cast<int>(g_dpi), 96);
 
     g_popupHwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
@@ -808,8 +859,8 @@ void paint_window(HWND hwnd) {
 
     if (snapshot.empty()) {
         Gdiplus::RectF emptyRect(pad + sf(12.0f), topPad + sf(36.0f), leftW - sf(24.0f), sf(22.0f));
-        g.DrawString(TR(L"Empty — paste a link on the right, click \"Fetch Info\" and add a task",
-                        L"Пусто — вставь ссылку справа, нажми «Получить инфо» и добавь задачу"),
+        g.DrawString(TR(L"Empty - paste a link on the right, click \"Fetch Info\" and add a task",
+                        L"Пусто - вставь ссылку справа, нажми <<Получить инфо>> и добавь задачу"),
                      -1, &fItemMeta, emptyRect, &singleLine, &brSub);
     } else {
         float rowTop = topPad + sf(34.0f);
@@ -853,7 +904,7 @@ void paint_window(HWND hwnd) {
             cFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
             cFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             cFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-            g.DrawString(L"×", -1, &fClose, rClose, &cFmt, &brWhite);
+            g.DrawString(L"x", -1, &fClose, rClose, &cFmt, &brWhite);
 
             float pctW = sf(48.0f);
             float pctRight = rClose.X - sf(6.0f);
@@ -1216,8 +1267,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 s_lastFetchedUploader = res->uploader;
                 s_lastFetchedDuration = res->duration;
                 s_lastFetchedThumb = res->thumb_bytes;
-                s_metaAuthor = TR(L"Author: ", L"Автор: ") + (res->uploader.empty() ? L"—" : res->uploader);
-                s_metaDuration = res->duration.empty() ? L"—" : res->duration;
+                s_metaAuthor = TR(L"Author: ", L"Автор: ") + (res->uploader.empty() ? L"-" : res->uploader);
+                s_metaDuration = res->duration.empty() ? L"-" : res->duration;
             } else {
                 s_metaLoaded = false;
                 s_loadedUrl.clear();
@@ -1229,7 +1280,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 s_metaAuthor = res->error_msg.empty()
                     ? TR(L"Check the link or network connection", L"Проверь ссылку или подключение к сети")
                     : res->error_msg;
-                s_metaDuration = L"—";
+                s_metaDuration = L"-";
             }
 
             sync_options_enabled_state();
