@@ -11,6 +11,14 @@
 #include "downloader.h"
 #include "ui.h"
 
+namespace {
+#if defined(APP_LANG_RU)
+constexpr wchar_t kMainWndTitle[] = L"Video Downloader - Версия v1.2";
+#else
+constexpr wchar_t kMainWndTitle[] = L"Video Downloader - Version v1.2";
+#endif
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     enable_high_dpi();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -55,7 +63,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g_hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"Video Downloader",
+        kMainWndTitle,
         style,
         posX, posY,
         fullW, fullH,
