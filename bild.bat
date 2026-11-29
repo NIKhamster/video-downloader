@@ -1,42 +1,50 @@
 @echo off
+chcp 65001 >nul
+setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 echo 1 - EN
 echo 2 - RU
-set /p L=Lang: 
+set /p LANG_CHOICE=Lang: 
 
-if "%L%"=="2" (
-  set D=-DAPP_LANG_RU
-  set OUT=VideoDownloader_RU_x64.exe
+if "%LANG_CHOICE%"=="1" (
+    set "LANG_DEF=-DAPP_LANG_EN"
+    set "OUT_EXE=VideoDownloader_EN_x64.exe"
+) else if "%LANG_CHOICE%"=="2" (
+    set "LANG_DEF=-DAPP_LANG_RU"
+    set "OUT_EXE=VideoDownloader_RU_x64.exe"
 ) else (
-  set D=-DAPP_LANG_EN
-  set OUT=VideoDownloader_EN_x64.exe
+    echo Invalid choice.
+    exit /b 1
 )
 
-set RES=
-if exist resources.rc (
-  windres -F pe-x86-64 resources.rc -O coff -o resources.o
-  if errorlevel 1 goto err
-  set RES=resources.o
+if exist "%OUT_EXE%" del /q "%OUT_EXE%"
+
+set "RES_OBJ="
+if exist "resources.rc" (
+    windres -O coff "resources.rc" -o "resources.o"
+    if errorlevel 1 (
+        echo windres error.
+        pause
+        exit /b 1
+    )
+    set "RES_OBJ=resources.o"
 )
 
-set SRC=main.cpp ui.cpp theme.cpp downloader.cpp
+g++ -std=c++17 -O2 -mwindows -municode -DUNICODE -D_UNICODE %LANG_DEF% ^
+    main.cpp ui.cpp tooltips.cpp theme.cpp downloader.cpp %RES_OBJ% ^
+    -static -static-libgcc -static-libstdc++ ^
+    -lgdiplus -lcomctl32 -lwininet -lole32 -luuid -lshell32 -ldwmapi ^
+    -o "%OUT_EXE%"
 
-g++ -m64 -std=c++17 -O3 %D% -mwindows -municode -static-libgcc %SRC% %RES% -o %OUT% -Wl,-Bstatic -l:libstdc++.a -lpthread -Wl,-Bdynamic -s -lgdiplus -lcomctl32 -lole32 -lshell32 -luuid -ldwmapi -lwininet
-set BUILD_ERR=%errorlevel%
+if exist "resources.o" del /q "resources.o"
 
-if exist resources.o del /q resources.o
-if not "%BUILD_ERR%"=="0" goto err
+if errorlevel 1 (
+    echo BUILD ERROR
+    pause
+    exit /b 1
+)
 
-echo.
-echo OK: %OUT%
-echo Checking external runtime DLLs...
-objdump -p "%OUT%" | findstr /i "DLL Name:"
+echo OK: %OUT_EXE%
+if exist "objdump.exe" objdump -p "%OUT_EXE%" | findstr /i "DLL Name:"
 pause
-exit /b 0
-
-:err
-echo.
-echo BUILD ERROR
-pause
-exit /b 1

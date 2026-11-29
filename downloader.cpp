@@ -1,338 +1,955 @@
 #include "downloader.h"
+#include "lang_map.h"
 #include "ui.h"
 #include <wininet.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <algorithm>
-#include <array>
-#include <chrono>
-#include <cstdlib>
-#include <cstring>
-#include <cwchar>
-#include <regex>
+#include <cctype>
+#include <cstdio>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <set>
+#include <sstream>
 #include <thread>
 
 namespace fs = std::filesystem;
 
+std::atomic<bool> g_fetchingMeta{false};
 std::mutex g_queueMutex;
 std::vector<QueueTask> g_tasks;
-int g_nextTaskId = 1;
-std::atomic<bool> g_workerRunning{false};
-std::atomic<bool> g_fetchingMeta{false};
-std::atomic<int> g_cancelTaskId{0};
-static std::atomic<long long> s_lastUiPostMs{0};
 
 std::mutex g_procMutex;
 DWORD g_activeChildPid = 0;
 HANDLE g_activeChildProcess = nullptr;
-int g_activeChildTaskId = 0;
-
-std::wstring g_binDir;
-std::wstring g_ytdlpPath;
-std::wstring g_ffmpegPath;
 
 namespace {
 
-long long now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
+std::atomic<int> s_nextTaskId{1};
+std::atomic<bool> s_workerRunning{false};
+std::thread s_workerThread;
+std::atomic<bool> s_appExiting{false};
 
-void post_queue_update_throttled(bool force = false) {
-    long long cur = now_ms();
-    long long prev = s_lastUiPostMs.load();
-    if (force || (cur - prev >= 80)) {
-        if (s_lastUiPostMs.compare_exchange_strong(prev, cur) || force) {
-            PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
-        }
-    }
-}
-
-std::wstring utf8_to_wide(const std::string& str) {
-    if (str.empty()) return L"";
-    int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
-    std::wstring out(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), out.data(), len);
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
     return out;
 }
 
-std::string wide_to_utf8(const std::wstring& wstr) {
-    if (wstr.empty()) return "";
-    int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), out.data(), len, nullptr, nullptr);
+std::string wide_to_utf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
     return out;
 }
 
-int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
+std::wstring to_lower_w(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(std::towlower(c));
+    return s;
 }
 
-std::wstring decode_json_string(const std::string& raw) {
+std::wstring sanitize_filename(const std::wstring& raw) {
     std::wstring out;
     out.reserve(raw.size());
-    size_t i = 0;
-    while (i < raw.size()) {
-        if (raw[i] == '\\' && i + 1 < raw.size()) {
-            char c = raw[i + 1];
-            if (c == 'u' && i + 5 < raw.size()) {
-                int h1 = hex_val(raw[i + 2]);
-                int h2 = hex_val(raw[i + 3]);
-                int h3 = hex_val(raw[i + 4]);
-                int h4 = hex_val(raw[i + 5]);
-                if (h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0) {
-                    wchar_t wc = static_cast<wchar_t>((h1 << 12) | (h2 << 8) | (h3 << 4) | h4);
-                    out.push_back(wc);
-                    i += 6;
-                    continue;
-                }
+    bool prevSpace = true;
+
+    for (size_t i = 0; i < raw.size(); ++i) {
+        wchar_t c = raw[i];
+
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 < raw.size() && raw[i + 1] >= 0xDC00 && raw[i + 1] <= 0xDFFF) {
+                ++i;
             }
-            if (c == 'n' || c == 't') out.push_back(L' ');
-            else if (c != 'r') out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
-            i += 2;
+            if (!prevSpace) {
+                out.push_back(L' ');
+                prevSpace = true;
+            }
+            continue;
+        }
+
+        if ((c >= 0xDC00 && c <= 0xDFFF) || c == 0xFE0E || c == 0xFE0F || c == 0x200D) {
+            if (!prevSpace) {
+                out.push_back(L' ');
+                prevSpace = true;
+            }
+            continue;
+        }
+
+        if (c == L'<' || c == L'>' || c == L':' || c == L'"' ||
+            c == L'/' || c == L'\\' || c == L'|' || c == L'?' || c == L'*' ||
+            c < 32) {
+            out.push_back(L'_');
+            prevSpace = false;
+        } else if (c == L' ') {
+            if (!prevSpace) {
+                out.push_back(L' ');
+                prevSpace = true;
+            }
         } else {
-            size_t start = i;
-            while (i < raw.size() && raw[i] != '\\') ++i;
-            out += utf8_to_wide(raw.substr(start, i - start));
+            out.push_back(c);
+            prevSpace = false;
         }
     }
+
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) out.pop_back();
+    if (out.empty()) out = L"download";
+    if (out.size() > 140) out.resize(140);
     return out;
 }
 
-std::wstring extract_youtube_id(const std::wstring& url) {
-    std::wregex re1(L"(?:v=|youtu\\.be/|shorts/)([A-Za-z0-9_-]{11})");
-    std::wsmatch m;
-    if (std::regex_search(url, m, re1)) {
-        return m[1].str();
-    }
-    return L"";
+std::wstring exe_dir() {
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    fs::path p(buf);
+    return p.parent_path().wstring();
 }
 
-std::wstring sanitize_filename_w(const std::wstring& raw) {
-    std::wstring clean;
-    clean.reserve(raw.size());
-    const wchar_t forbidden[] = L"<>:\"/\\|?*";
-    for (wchar_t ch : raw) {
-        if (ch < 32) continue;
-        if (std::wcschr(forbidden, ch) != nullptr) {
-            clean.push_back(L'_');
-        } else {
-            clean.push_back(ch);
-        }
-    }
-    clean = trim_w(clean);
-    while (!clean.empty() && (clean.back() == L'.' || clean.back() == L' ')) {
-        clean.pop_back();
-    }
-    if (clean.empty()) return L"download";
-    if (clean.size() > 120) clean.resize(120);
-    return clean;
-}
-
-std::wstring reserve_unique_base_path(const std::wstring& saveDir, const std::wstring& rawTitle, const std::wstring& ext) {
-    std::wstring baseName = sanitize_filename_w(rawTitle);
-    std::error_code ec;
-
-    auto nameTaken = [&](const std::wstring& candidateBase) -> bool {
-        fs::path pExact = fs::path(saveDir) / (candidateBase + L"." + ext);
-        if (fs::exists(pExact, ec)) return true;
-
-        std::wstring lowCand = to_lower_w(candidateBase);
-        for (const auto& entry : fs::directory_iterator(saveDir, ec)) {
-            if (ec) break;
-            if (!entry.is_regular_file(ec)) continue;
-            std::wstring fnLow = to_lower_w(entry.path().filename().wstring());
-            if (fnLow.rfind(lowCand + L".", 0) == 0 || fnLow.rfind(lowCand + L" (", 0) == 0) {
-                return true;
-            }
-        }
-
-        std::lock_guard<std::mutex> lk(g_queueMutex);
-        for (const auto& t : g_tasks) {
-            if (to_lower_w(t.saveDir) == to_lower_w(saveDir)) {
-                std::wstring existingStem = to_lower_w(fs::path(t.targetFileNoExt).filename().wstring());
-                if (existingStem == lowCand) return true;
-            }
-        }
-        return false;
-    };
-
-    if (!nameTaken(baseName)) {
-        return (fs::path(saveDir) / baseName).wstring();
-    }
-
-    for (int idx = 1; idx < 1000; ++idx) {
-        std::wstring cand = baseName + L" (" + std::to_wstring(idx) + L")";
-        if (!nameTaken(cand)) {
-            return (fs::path(saveDir) / cand).wstring();
-        }
-    }
-    return (fs::path(saveDir) / (baseName + L" (copy)")).wstring();
-}
-
-std::wstring detect_platform(const std::wstring& url) {
-    std::wstring low = to_lower_w(url);
-    if (low.find(L"youtube.com") != std::wstring::npos || low.find(L"youtu.be") != std::wstring::npos)
-        return L"YouTube";
-    if (low.find(L"tiktok.com") != std::wstring::npos)
-        return L"TikTok";
-    if (low.find(L"rutube.ru") != std::wstring::npos)
-        return L"RuTube";
-    if (low.find(L"vk.com") != std::wstring::npos || low.find(L"vkvideo.ru") != std::wstring::npos)
-        return TR(L"VK Video", L"VK Видео");
-    return TR(L"Web Media", L"Веб-медиа");
-}
-
-std::wstring quote_arg(const std::wstring& s) {
-    return L"\"" + s + L"\"";
-}
-
-std::wstring format_seconds(int totalSec) {
-    if (totalSec <= 0) return L"—";
-    int h = totalSec / 3600;
-    int m = (totalSec % 3600) / 60;
-    int sec = totalSec % 60;
-    wchar_t buf[32]{};
-    if (h > 0) std::swprintf(buf, 31, L"%d:%02d:%02d", h, m, sec);
-    else std::swprintf(buf, 31, L"%02d:%02d", m, sec);
-    return buf;
-}
-
-std::wstring extract_resource(int resId, const std::wstring& fileName, bool forceOverwrite) {
-    fs::path dir = fs::temp_directory_path() / L"VideoDownloaderBin";
+std::wstring ensure_tools_extracted() {
+    fs::path dir(exe_dir());
     std::error_code ec;
     fs::create_directories(dir, ec);
-    g_binDir = dir.wstring();
 
-    fs::path outPath = dir / fileName;
-    if (!forceOverwrite && fs::exists(outPath, ec) && fs::file_size(outPath, ec) > 0) {
-        return outPath.wstring();
-    }
+    struct ToolSpec {
+        int resId;
+        const wchar_t* fileName;
+    };
+    const ToolSpec tools[] = {
+        {101, L"yt-dlp.exe"},
+        {102, L"ffmpeg.exe"}
+    };
 
     HMODULE hMod = GetModuleHandleW(nullptr);
-    HRSRC hRes = FindResourceW(hMod, MAKEINTRESOURCEW(resId), RT_RCDATA);
-    if (!hRes) return outPath.wstring();
+    for (const auto& t : tools) {
+        fs::path target = dir / t.fileName;
+        if (fs::exists(target, ec) && fs::file_size(target, ec) > 0) continue;
 
-    DWORD size = SizeofResource(hMod, hRes);
-    HGLOBAL hMem = LoadResource(hMod, hRes);
-    if (!hMem || size == 0) return outPath.wstring();
+        HRSRC hRes = FindResourceW(hMod, MAKEINTRESOURCEW(t.resId), RT_RCDATA);
+        if (!hRes) continue;
+        HGLOBAL hMem = LoadResource(hMod, hRes);
+        if (!hMem) continue;
+        DWORD sz = SizeofResource(hMod, hRes);
+        void* ptr = LockResource(hMem);
+        if (!ptr || sz == 0) continue;
 
-    void* data = LockResource(hMem);
-    if (!data) return outPath.wstring();
-
-    HANDLE hFile = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(hFile, data, size, &written, nullptr);
-        CloseHandle(hFile);
-    }
-    return outPath.wstring();
-}
-
-void prepend_bindir_to_path() {
-    if (g_binDir.empty()) return;
-    wchar_t oldPath[32767]{};
-    DWORD n = GetEnvironmentVariableW(L"PATH", oldPath, 32767);
-    std::wstring curPath = (n > 0 && n < 32767) ? oldPath : L"";
-    if (curPath.find(g_binDir) == std::wstring::npos) {
-        std::wstring newPath = g_binDir;
-        if (!curPath.empty()) {
-            newPath += L";";
-            newPath += curPath;
-        }
-        SetEnvironmentVariableW(L"PATH", newPath.c_str());
-    }
-}
-
-void cleanup_temp_fragments_for_base(const std::wstring& targetBase) {
-    if (targetBase.empty()) return;
-    std::error_code ec;
-    fs::path baseP(targetBase);
-    fs::path dir = baseP.parent_path();
-    std::wstring stemLow = to_lower_w(baseP.filename().wstring());
-    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
-
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        std::wstring fnLow = to_lower_w(entry.path().filename().wstring());
-        std::wstring extLow = to_lower_w(entry.path().extension().wstring());
-
-        if (fnLow.rfind(stemLow, 0) == 0) {
-            if (extLow == L".part" || extLow == L".ytdl" || extLow == L".temp" || extLow == L".tmp") {
-                fs::remove(entry.path(), ec);
-            }
+        std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs.write(static_cast<const char*>(ptr), sz);
         }
     }
+    return dir.wstring();
 }
 
-template <typename LineCallback>
-int run_process_lines(const std::wstring& cmdLine, int taskId, LineCallback onLine) {
-    prepend_bindir_to_path();
+std::wstring quote_arg(const std::wstring& a) {
+    if (a.empty()) return L"\"\"";
+    if (a.find_first_of(L" \t\"") == std::wstring::npos) return a;
+    std::wstring out = L"\"";
+    for (wchar_t c : a) {
+        if (c == L'"') out += L"\\\"";
+        else out.push_back(c);
+    }
+    out += L"\"";
+    return out;
+}
 
+std::string run_process_capture_stdout(const std::wstring& cmdLine, DWORD* outExitCode = nullptr) {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
     HANDLE hRead = nullptr, hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return "";
     SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-    si.wShowWindow = SW_HIDE;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.hStdOutput = hWrite;
     si.hStdError = hWrite;
+    si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi{};
     std::wstring mutableCmd = cmdLine;
-
-    BOOL ok = CreateProcessW(
-        nullptr, mutableCmd.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
-    );
-
+    BOOL ok = CreateProcessW(nullptr, mutableCmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     CloseHandle(hWrite);
+
     if (!ok) {
         CloseHandle(hRead);
-        return -1;
+        return "";
     }
 
     {
         std::lock_guard<std::mutex> lk(g_procMutex);
         g_activeChildPid = pi.dwProcessId;
         g_activeChildProcess = pi.hProcess;
-        g_activeChildTaskId = taskId;
     }
 
-    std::string pending;
-    std::array<char, 512> buf{};
+    std::string output;
+    char buf[4096];
     DWORD bytesRead = 0;
+    while (ReadFile(hRead, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        output.append(buf, bytesRead);
+    }
+    CloseHandle(hRead);
 
-    while (ReadFile(hRead, buf.data(), static_cast<DWORD>(buf.size() - 1), &bytesRead, nullptr) && bytesRead > 0) {
-        if (taskId > 0 && g_cancelTaskId.load() == taskId) break;
-        buf[bytesRead] = '\0';
-        pending += buf.data();
-        size_t pos = 0;
-        while ((pos = pending.find_first_of("\r\n")) != std::string::npos) {
-            std::string line = pending.substr(0, pos);
-            pending.erase(0, pos + 1);
-            if (!line.empty()) onLine(utf8_to_wide(line));
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    if (outExitCode) *outExitCode = exitCode;
+
+    {
+        std::lock_guard<std::mutex> lk(g_procMutex);
+        if (g_activeChildPid == pi.dwProcessId) {
+            g_activeChildPid = 0;
+            g_activeChildProcess = nullptr;
         }
     }
-    if (!(taskId > 0 && g_cancelTaskId.load() == taskId) && !pending.empty()) {
-        onLine(utf8_to_wide(pending));
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return output;
+}
+
+std::vector<BYTE> read_file_bytes(const fs::path& p) {
+    std::vector<BYTE> out;
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return out;
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) return out;
+    out.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    return out;
+}
+
+bool can_gdiplus_decode(const std::vector<BYTE>& data) {
+    if (data.size() < 16) return false;
+    IStream* st = nullptr;
+    Gdiplus::Image* img = load_image_from_bytes(data, &st);
+    bool ok = (img != nullptr && img->GetLastStatus() == Gdiplus::Ok && img->GetWidth() > 0 && img->GetHeight() > 0);
+    if (img) delete img;
+    if (st) st->Release();
+    return ok;
+}
+
+std::vector<BYTE> download_url_bytes(const std::wstring& url) {
+    std::vector<BYTE> result;
+    if (url.empty()) return result;
+
+    const wchar_t* ua = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    HINTERNET hInet = InternetOpenW(ua, INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (hInet) {
+        DWORD timeout = 8000;
+        InternetSetOptionW(hInet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+        InternetSetOptionW(hInet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+
+        HINTERNET hUrl = InternetOpenUrlW(hInet, url.c_str(), nullptr, 0,
+                                          INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_SECURE, 0);
+        if (!hUrl) {
+            hUrl = InternetOpenUrlW(hInet, url.c_str(), nullptr, 0,
+                                    INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+        }
+        if (hUrl) {
+            BYTE buf[16384];
+            DWORD read = 0;
+            while (InternetReadFile(hUrl, buf, sizeof(buf), &read) && read > 0) {
+                result.insert(result.end(), buf, buf + read);
+                if (result.size() > 8 * 1024 * 1024) break;
+            }
+            InternetCloseHandle(hUrl);
+        }
+        InternetCloseHandle(hInet);
     }
 
-    if (taskId > 0 && g_cancelTaskId.load() == taskId) {
-        terminate_process_tree_by_pid(pi.dwProcessId);
+    if (!result.empty() && can_gdiplus_decode(result)) return result;
+    result.clear();
+
+    wchar_t tempDir[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+        fs::path tmpImg = fs::path(tempDir) / (L"vd_thumb_" + std::to_wstring(GetTickCount64()) + L".img");
+        std::wstring cmd = L"curl.exe -fsSL --max-time 8 -A " + quote_arg(ua) +
+                           L" -o " + quote_arg(tmpImg.wstring()) + L" " + quote_arg(url);
+        DWORD ec = 1;
+        run_process_capture_stdout(cmd, &ec);
+        result = read_file_bytes(tmpImg);
+        std::error_code fsEc;
+        fs::remove(tmpImg, fsEc);
+        if (!result.empty() && can_gdiplus_decode(result)) return result;
+        result.clear();
     }
+    return result;
+}
+
+std::vector<BYTE> fetch_thumbnail_via_ytdlp(const std::wstring& url) {
+    std::vector<BYTE> bytes;
+    wchar_t tempDir[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, tempDir) == 0) return bytes;
+
+    fs::path subDir = fs::path(tempDir) / (L"vd_th_" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    fs::create_directories(subDir, ec);
+
+    std::wstring toolsDir = ensure_tools_extracted();
+    fs::path ytdlpExe = fs::path(toolsDir) / L"yt-dlp.exe";
+    fs::path outTpl = subDir / L"thumb";
+
+    std::wstring cmd = quote_arg(ytdlpExe.wstring()) +
+                       L" --no-playlist --no-warnings --skip-download --write-thumbnail --convert-thumbnails jpg -o " +
+                       quote_arg(outTpl.wstring()) + L" " + quote_arg(url);
+    run_process_capture_stdout(cmd, nullptr);
+
+    for (const auto& entry : fs::directory_iterator(subDir, ec)) {
+        if (entry.is_regular_file(ec)) {
+            auto candidate = read_file_bytes(entry.path());
+            if (!candidate.empty() && can_gdiplus_decode(candidate)) {
+                bytes = std::move(candidate);
+                break;
+            }
+        }
+    }
+    fs::remove_all(subDir, ec);
+    return bytes;
+}
+
+std::wstring extract_json_wstring(const std::string& json, const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    while (pos != std::string::npos) {
+        size_t colon = json.find(':', pos + needle.size());
+        if (colon == std::string::npos) break;
+
+        bool onlyWs = true;
+        for (size_t k = pos + needle.size(); k < colon; ++k) {
+            if (!std::isspace(static_cast<unsigned char>(json[k]))) {
+                onlyWs = false;
+                break;
+            }
+        }
+        if (!onlyWs) {
+            pos = json.find(needle, pos + needle.size());
+            continue;
+        }
+
+        size_t valStart = colon + 1;
+        while (valStart < json.size() && std::isspace(static_cast<unsigned char>(json[valStart]))) ++valStart;
+        if (valStart >= json.size() || json[valStart] != '"') {
+            pos = json.find(needle, pos + needle.size());
+            continue;
+        }
+
+        std::string raw;
+        size_t i = valStart + 1;
+        while (i < json.size()) {
+            char c = json[i++];
+            if (c == '\\' && i < json.size()) {
+                char esc = json[i++];
+                if (esc == '"' || esc == '\\' || esc == '/') raw.push_back(esc);
+                else if (esc == 'n') raw.push_back('\n');
+                else if (esc == 'r') raw.push_back('\r');
+                else if (esc == 't') raw.push_back('\t');
+                else if (esc == 'u' && i + 4 <= json.size()) {
+                    unsigned int code = 0;
+                    std::istringstream hex(json.substr(i, 4));
+                    hex >> std::hex >> code;
+                    i += 4;
+                    if (code >= 0xD800 && code <= 0xDBFF &&
+                        i + 6 <= json.size() && json[i] == '\\' && json[i + 1] == 'u') {
+                        unsigned int low = 0;
+                        std::istringstream hexLow(json.substr(i + 2, 4));
+                        hexLow >> std::hex >> low;
+                        if (low >= 0xDC00 && low <= 0xDFFF) {
+                            i += 6;
+                            wchar_t pair[2] = {
+                                static_cast<wchar_t>(code),
+                                static_cast<wchar_t>(low)
+                            };
+                            raw += wide_to_utf8(std::wstring(pair, 2));
+                            continue;
+                        }
+                    }
+                    std::wstring wch(1, static_cast<wchar_t>(code));
+                    raw += wide_to_utf8(wch);
+                } else {
+                    raw.push_back(esc);
+                }
+            } else if (c == '"') {
+                break;
+            } else {
+                raw.push_back(c);
+            }
+        }
+        return utf8_to_wide(raw);
+    }
+    return L"";
+}
+
+long long extract_json_ll(const std::string& json, const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return 0;
+    size_t colon = json.find(':', pos + needle.size());
+    if (colon == std::string::npos) return 0;
+    size_t i = colon + 1;
+    while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i]))) ++i;
+    bool neg = false;
+    if (i < json.size() && json[i] == '-') {
+        neg = true;
+        ++i;
+    }
+    long long val = 0;
+    bool any = false;
+    while (i < json.size() && std::isdigit(static_cast<unsigned char>(json[i]))) {
+        any = true;
+        val = val * 10 + (json[i] - '0');
+        ++i;
+    }
+    return any ? (neg ? -val : val) : 0;
+}
+
+std::wstring format_duration_sec(long long sec) {
+    if (sec <= 0) return L"-";
+    long long h = sec / 3600;
+    long long m = (sec % 3600) / 60;
+    long long s = sec % 60;
+    wchar_t buf[64]{};
+    if (h > 0) {
+        swprintf_s(buf, L"%lld:%02lld:%02lld", h, m, s);
+    } else {
+        swprintf_s(buf, L"%lld:%02lld", m, s);
+    }
+    return buf;
+}
+
+std::wstring detect_platform_from_metadata(const std::string& json) {
+    std::wstring ext = extract_json_wstring(json, "extractor_key");
+    if (ext.empty()) ext = extract_json_wstring(json, "extractor");
+    if (ext.empty()) ext = extract_json_wstring(json, "ie_key");
+    if (ext.empty()) ext = extract_json_wstring(json, "webpage_url_domain");
+
+    ext = trim_w(ext);
+    if (ext.empty() || to_lower_w(ext) == L"generic") {
+        return TR(L"Unknown", L"Неизвестно");
+    }
+
+    for (wchar_t& c : ext) {
+        if (c == L'_' || c == L'-') c = L' ';
+    }
+    if (!ext.empty() && std::iswlower(ext[0])) {
+        ext[0] = static_cast<wchar_t>(std::towupper(ext[0]));
+    }
+    return ext;
+}
+
+std::wstring friendly_lang_name(const std::wstring& code) {
+#ifdef APP_LANG_RU
+    return lookup_language_display_name(code, true);
+#else
+    return lookup_language_display_name(code, false);
+#endif
+}
+
+bool is_plausible_lang_code(const std::wstring& low) {
+    if (low.size() < 2 || low.size() > 12) return false;
+    if (low == L"none" || low == L"null" || low == L"und" || low == L"unknown" ||
+        low == L"auto" || low == L"default" || low == L"ext" ||
+        low == L"format_note" || low == L"language_preference" ||
+        low == L"vcodec" || low == L"acodec" || low == L"protocol") {
+        return false;
+    }
+    for (wchar_t c : low) {
+        bool ok = (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+void collect_track_variants(const std::string& json, MetaResult& res) {
+    std::set<std::wstring> foundLangs;
+    std::map<std::wstring, std::wstring> langNotes;
+
+    size_t pos = 0;
+    while ((pos = json.find("\"language\"", pos)) != std::string::npos) {
+        size_t colon = json.find(':', pos + 10);
+        if (colon == std::string::npos) break;
+
+        size_t valStart = colon + 1;
+        while (valStart < json.size() && std::isspace(static_cast<unsigned char>(json[valStart]))) ++valStart;
+        if (valStart >= json.size() || json[valStart] != '"') {
+            pos = colon + 1;
+            continue;
+        }
+
+        size_t q2 = valStart + 1;
+        while (q2 < json.size()) {
+            if (json[q2] == '\\' && q2 + 1 < json.size()) {
+                q2 += 2;
+                continue;
+            }
+            if (json[q2] == '"') break;
+            ++q2;
+        }
+        if (q2 >= json.size()) break;
+
+        std::wstring lang = trim_w(utf8_to_wide(json.substr(valStart + 1, q2 - valStart - 1)));
+        std::wstring low = to_lower_w(lang);
+        if (is_plausible_lang_code(low)) {
+            foundLangs.insert(low);
+
+            size_t winStart = (pos > 240) ? (pos - 240) : 0;
+            size_t winEnd = std::min(json.size(), pos + 360);
+            std::string win = json.substr(winStart, winEnd - winStart);
+            std::wstring note = extract_json_wstring(win, "format_note");
+            if (!note.empty() && to_lower_w(note).find(L"audio") != std::wstring::npos) {
+                langNotes[low] = note;
+            }
+        }
+        pos = q2 + 1;
+    }
+
+    if (foundLangs.size() <= 1) return;
+
+    TrackVariant autoVar;
+    autoVar.code = L"";
+    autoVar.label = TR(L"Default / Auto", L"По умолчанию / Авто");
+    res.track_variants.push_back(std::move(autoVar));
+
+    for (const auto& code : foundLangs) {
+        TrackVariant tv;
+        tv.code = code;
+        std::wstring pretty = friendly_lang_name(code);
+        auto itNote = langNotes.find(code);
+        if (itNote != langNotes.end() && !itNote->second.empty()) {
+            tv.label = pretty.empty() ? itNote->second : (pretty + L" (" + itNote->second + L")");
+        } else {
+            tv.label = pretty.empty() ? code : (pretty + L" [" + code + L"]");
+        }
+        res.track_variants.push_back(std::move(tv));
+    }
+}
+
+bool is_clean_ext(const std::wstring& ext) {
+    if (ext.empty() || ext.size() > 8) return false;
+    if (ext == L"mhtml" || ext == L"unknown_video" || ext == L"unknown_audio" || ext == L"none") return false;
+    for (wchar_t c : ext) {
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9'))) return false;
+    }
+    return true;
+}
+
+void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
+    res.video_formats.clear();
+    res.audio_formats.clear();
+    res.video_qualities.clear();
+    res.audio_qualities.clear();
+
+    std::set<std::wstring> vExts;
+    std::set<std::wstring> aExts;
+    std::set<int, std::greater<int>> heights;
+    std::set<int, std::greater<int>> abrs;
+
+    size_t fmtPos = json.find("\"formats\"");
+    if (fmtPos != std::string::npos) {
+        size_t arrStart = json.find('[', fmtPos);
+        if (arrStart != std::string::npos) {
+            size_t arrEnd = json.size();
+            const char* stopKeys[] = {
+                "\"thumbnails\"",
+                "\"automatic_captions\"",
+                "\"subtitles\"",
+                "\"requested_formats\"",
+                "\"requested_downloads\""
+            };
+            for (const char* sk : stopKeys) {
+                size_t p = json.find(sk, arrStart);
+                if (p != std::string::npos && p < arrEnd) {
+                    arrEnd = p;
+                }
+            }
+
+            std::string slice = json.substr(arrStart, arrEnd - arrStart);
+
+            size_t pos = 0;
+            while ((pos = slice.find("\"height\"", pos)) != std::string::npos) {
+                size_t winL = (pos > 220) ? (pos - 220) : 0;
+                size_t winR = std::min(slice.size(), pos + 220);
+                std::string win = slice.substr(winL, winR - winL);
+
+                std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(win, "vcodec")));
+                if (vcodec != L"none") {
+                    long long h = extract_json_ll(win, "height");
+                    if (h >= 144 && h <= 4320) {
+                        heights.insert(static_cast<int>(h));
+                    }
+                    std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
+                    if (is_clean_ext(ext)) vExts.insert(ext);
+                }
+                pos += 8;
+            }
+
+            pos = 0;
+            while ((pos = slice.find("\"abr\"", pos)) != std::string::npos) {
+                size_t winL = (pos > 220) ? (pos - 220) : 0;
+                size_t winR = std::min(slice.size(), pos + 220);
+                std::string win = slice.substr(winL, winR - winL);
+
+                std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(win, "acodec")));
+                if (acodec != L"none") {
+                    long long abr = extract_json_ll(win, "abr");
+                    if (abr >= 16 && abr <= 1024) {
+                        abrs.insert(static_cast<int>(abr));
+                    }
+                    std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
+                    if (is_clean_ext(ext)) aExts.insert(ext);
+                }
+                pos += 5;
+            }
+
+            pos = 0;
+            while ((pos = slice.find("\"ext\"", pos)) != std::string::npos) {
+                size_t winL = (pos > 60) ? (pos - 60) : 0;
+                size_t winR = std::min(slice.size(), pos + 260);
+                std::string win = slice.substr(winL, winR - winL);
+                std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
+                if (is_clean_ext(ext)) {
+                    std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(win, "vcodec")));
+                    std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(win, "acodec")));
+                    if (!vcodec.empty() && vcodec != L"none") vExts.insert(ext);
+                    if (!acodec.empty() && acodec != L"none") aExts.insert(ext);
+                }
+                pos += 5;
+            }
+        }
+    }
+
+    if (!vExts.empty()) {
+        res.video_formats.assign(vExts.begin(), vExts.end());
+    } else {
+        res.video_formats = {L"mp4"};
+    }
+
+    if (!aExts.empty()) {
+        res.audio_formats.assign(aExts.begin(), aExts.end());
+    } else {
+        res.audio_formats = {L"mp3"};
+    }
+
+    res.video_qualities.push_back(QualityOption{
+        TR(L"Best with Audio", L"Лучшее со звуком"),
+        L"bv*+ba/b"
+    });
+    for (int h : heights) {
+        std::wstring label = std::to_wstring(h) + L"p";
+        if (h >= 2160) label += L" (4K)";
+        else if (h >= 1440) label += L" (2K)";
+        else if (h == 1080) label += L" (Full HD)";
+        else if (h == 720) label += L" (HD)";
+
+        std::wstring sel = L"bv*[height<=" + std::to_wstring(h) + L"]+ba/b[height<=" + std::to_wstring(h) + L"]/bv*+ba/b";
+        res.video_qualities.push_back(QualityOption{label, sel});
+    }
+
+    res.audio_qualities.push_back(QualityOption{
+        TR(L"Best Quality", L"Лучшее качество"),
+        L"ba/b"
+    });
+    for (int abr : abrs) {
+        std::wstring label = std::to_wstring(abr) + L" kbps";
+        std::wstring sel = L"ba[abr<=" + std::to_wstring(abr + 15) + L"]/ba/b";
+        res.audio_qualities.push_back(QualityOption{label, sel});
+    }
+}
+
+std::wstring build_kind_label(bool isAudio,
+                              const std::wstring& fmtStr,
+                              const std::wstring& qStr,
+                              const std::vector<std::wstring>& selectedLangs,
+                              const std::wstring& langCode) {
+    std::wstring label = (isAudio ? TR(L"AUDIO", L"ЗВУК") : TR(L"VIDEO", L"ВИДЕО")) +
+                         std::wstring(L" · ") + fmtStr + L" · " + qStr;
+    if (selectedLangs.size() > 1) {
+        label += L" · " + std::to_wstring(selectedLangs.size()) + TR(L" tracks", L" дор");
+    } else if (!langCode.empty()) {
+        label += L" · " + to_lower_w(langCode);
+    }
+    return label;
+}
+
+void run_single_download(QueueTask& task) {
+    std::wstring toolsDir = ensure_tools_extracted();
+    fs::path ytdlpExe = fs::path(toolsDir) / L"yt-dlp.exe";
+    fs::path ffmpegExe = fs::path(toolsDir) / L"ffmpeg.exe";
+
+    std::error_code ec;
+    if (task.saveDir.empty()) task.saveDir = default_save_dir();
+    fs::create_directories(task.saveDir, ec);
+
+    bool multiTrack = (!task.isAudio && task.selectedLangs.size() > 1);
+
+    std::wstring baseTitle = sanitize_filename(task.title.empty() ? L"video" : task.title);
+    std::wstring ext;
+    if (task.isAudio) {
+        if (task.formatIdx >= 0 && task.formatIdx < static_cast<int>(task.audioFormats.size())) {
+            ext = task.audioFormats[task.formatIdx];
+        }
+        if (ext.empty()) ext = L"mp3";
+    } else if (multiTrack) {
+        ext = L"mkv";
+    } else {
+        if (task.formatIdx >= 0 && task.formatIdx < static_cast<int>(task.videoFormats.size())) {
+            ext = task.videoFormats[task.formatIdx];
+        }
+        if (ext.empty()) ext = L"mp4";
+    }
+
+    fs::path outFile = fs::path(task.saveDir) / (baseTitle + L"." + ext);
+    int suffix = 1;
+    while (fs::exists(outFile, ec)) {
+        outFile = fs::path(task.saveDir) / (baseTitle + L" (" + std::to_wstring(suffix++) + L")." + ext);
+    }
+
+    std::wstring qSel;
+    if (task.isAudio) {
+        if (task.qualityIdx >= 0 && task.qualityIdx < static_cast<int>(task.audioQualities.size())) {
+            qSel = task.audioQualities[task.qualityIdx].formatSelector;
+        }
+        if (qSel.empty()) qSel = L"ba/b";
+    } else {
+        if (task.qualityIdx >= 0 && task.qualityIdx < static_cast<int>(task.videoQualities.size())) {
+            qSel = task.videoQualities[task.qualityIdx].formatSelector;
+        }
+        if (qSel.empty()) qSel = L"bv*+ba/b";
+    }
+
+    std::wstring finalFormatSel = qSel;
+    if (multiTrack) {
+        std::wstring vPart = L"bv*";
+        size_t plusPos = qSel.find(L'+');
+        if (plusPos != std::wstring::npos) {
+            vPart = qSel.substr(0, plusPos);
+        }
+
+        std::wstring multiAudio;
+        for (const auto& code : task.selectedLangs) {
+            std::wstring lc = to_lower_w(trim_w(code));
+            size_t sepPos = lc.find_first_of(L"-_");
+            if (sepPos != std::wstring::npos) lc = lc.substr(0, sepPos);
+            if (!lc.empty()) {
+                multiAudio += L"+ba[language^=" + lc + L"]";
+            }
+        }
+        if (!multiAudio.empty()) {
+            finalFormatSel = vPart + multiAudio + L"/" + qSel;
+        }
+    } else {
+        std::wstring lc = to_lower_w(trim_w(task.langCode));
+        std::wstring baseLang = lc;
+        size_t sepPos = baseLang.find_first_of(L"-_");
+        if (sepPos != std::wstring::npos) baseLang = baseLang.substr(0, sepPos);
+
+        if (!lc.empty()) {
+            std::wstring langPrefix = baseLang.empty() ? lc : baseLang;
+            if (task.isAudio) {
+                finalFormatSel = L"ba[language^=" + langPrefix + L"]/ba[language*=" + langPrefix + L"]/" + qSel;
+            } else {
+                size_t plusPos = qSel.find(L'+');
+                if (plusPos != std::wstring::npos) {
+                    std::wstring vPart = qSel.substr(0, plusPos);
+                    finalFormatSel = vPart + L"+ba[language^=" + langPrefix + L"]/" +
+                                     vPart + L"+ba[language*=" + langPrefix + L"]/" +
+                                     qSel;
+                }
+            }
+        }
+    }
+
+    std::wstringstream cmd;
+    cmd << quote_arg(ytdlpExe.wstring())
+        << L" --no-playlist --newline --no-warnings --retries 3 --fragment-retries 3";
+
+    if (fs::exists(ffmpegExe, ec)) {
+        cmd << L" --ffmpeg-location " << quote_arg(ffmpegExe.parent_path().wstring());
+    }
+
+    if (multiTrack) {
+        cmd << L" --audio-multistreams";
+        std::wstring mergerArgs = L"Merger:-map 0 -c copy";
+        for (size_t i = 0; i < task.selectedLangs.size(); ++i) {
+            std::wstring iso3 = to_iso639_2_lang(task.selectedLangs[i]);
+            if (!iso3.empty()) {
+                std::wstring titleTag = friendly_lang_name(task.selectedLangs[i]);
+                if (titleTag.empty()) {
+                    titleTag = iso3;
+                    for (wchar_t& c : titleTag) c = static_cast<wchar_t>(std::towupper(c));
+                }
+                std::wstring idxStr = std::to_wstring(i);
+                mergerArgs += L" -metadata:s:a:" + idxStr + L" language=" + iso3 +
+                              L" -metadata:s:a:" + idxStr + L" title=\"" + titleTag + L"\"";
+            }
+        }
+        cmd << L" --postprocessor-args " << quote_arg(mergerArgs);
+    } else if (!task.langCode.empty()) {
+        std::wstring lc = to_lower_w(trim_w(task.langCode));
+        size_t dash = lc.find_first_of(L"-_");
+        if (dash != std::wstring::npos) lc = lc.substr(0, dash);
+        if (!lc.empty()) {
+            cmd << L" -S " << quote_arg(L"lang:" + lc + L",res,abr");
+        }
+    }
+
+    if (task.isAudio) {
+        cmd << L" -f " << quote_arg(finalFormatSel)
+            << L" -x --audio-format " << quote_arg(ext)
+            << L" -o " << quote_arg(outFile.wstring())
+            << L" " << quote_arg(task.url);
+    } else {
+        cmd << L" -f " << quote_arg(finalFormatSel)
+            << L" --merge-output-format " << quote_arg(ext);
+        if (!multiTrack && to_lower_w(ext) == L"mp4") {
+            cmd << L" --postprocessor-args " << quote_arg(L"ffmpeg:-c:a aac -b:a 192k");
+        }
+        cmd << L" -o " << quote_arg(outFile.wstring())
+            << L" " << quote_arg(task.url);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        for (auto& t : g_tasks) {
+            if (t.id == task.id) {
+                t.state = TaskState::Downloading;
+                t.status = TR(L"Starting download", L"Запуск загрузки");
+                break;
+            }
+        }
+    }
+    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        for (auto& t : g_tasks) {
+            if (t.id == task.id) {
+                t.state = TaskState::Error;
+                t.status = TR(L"Failed to create pipe", L"Ошибка создания канала вывода");
+            }
+        }
+        if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+        return;
+    }
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring cmdStr = cmd.str();
+    BOOL created = CreateProcessW(nullptr, cmdStr.data(), nullptr, nullptr, TRUE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+
+    if (!created) {
+        CloseHandle(hRead);
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        for (auto& t : g_tasks) {
+            if (t.id == task.id) {
+                t.state = TaskState::Error;
+                t.status = TR(L"Failed to start yt-dlp.exe", L"Не удалось запустить yt-dlp.exe");
+            }
+        }
+        if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_procMutex);
+        g_activeChildPid = pi.dwProcessId;
+        g_activeChildProcess = pi.hProcess;
+    }
+
+    int lastSentPct = -1;
+    ULONGLONG lastUpdateTick = GetTickCount64();
+
+    auto notify_queue_throttled = [&](bool force) {
+        ULONGLONG now = GetTickCount64();
+        if (force || (now - lastUpdateTick >= 220)) {
+            lastUpdateTick = now;
+            if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+        }
+    };
+
+    std::string lineBuf;
+    std::string lastErrorLine;
+    char chBuf[1024];
+    DWORD nRead = 0;
+
+    auto process_line = [&](const std::string& rawLine) {
+        std::wstring wline = trim_w(utf8_to_wide(rawLine));
+        if (wline.empty()) return;
+
+        if (wline.find(L"ERROR:") != std::wstring::npos) {
+            lastErrorLine = wide_to_utf8(wline);
+        }
+
+        size_t pctPos = wline.find(L'%');
+        if (pctPos != std::wstring::npos) {
+            size_t start = pctPos;
+            while (start > 0 && (std::iswdigit(wline[start - 1]) || wline[start - 1] == L'.')) {
+                --start;
+            }
+            if (start < pctPos) {
+                double val = _wtof(wline.substr(start, pctPos - start).c_str());
+                int pct = std::clamp(static_cast<int>(val), 0, 100);
+                bool pctChanged = (pct != lastSentPct);
+                lastSentPct = pct;
+
+                std::lock_guard<std::mutex> lk(g_queueMutex);
+                for (auto& t : g_tasks) {
+                    if (t.id == task.id && t.state == TaskState::Downloading) {
+                        t.percent = pct;
+                        t.status = wline;
+                    }
+                }
+                notify_queue_throttled(pctChanged);
+                return;
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        for (auto& t : g_tasks) {
+            if (t.id == task.id && t.state == TaskState::Downloading) {
+                t.status = wline;
+            }
+        }
+        notify_queue_throttled(false);
+    };
+
+    while (ReadFile(hRead, chBuf, sizeof(chBuf), &nRead, nullptr) && nRead > 0) {
+        for (DWORD i = 0; i < nRead; ++i) {
+            char c = chBuf[i];
+            if (c == '\r' || c == '\n') {
+                if (!lineBuf.empty()) {
+                    process_line(lineBuf);
+                    lineBuf.clear();
+                }
+            } else {
+                lineBuf.push_back(c);
+            }
+        }
+    }
+    if (!lineBuf.empty()) process_line(lineBuf);
+    CloseHandle(hRead);
 
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exitCode = 1;
@@ -343,623 +960,324 @@ int run_process_lines(const std::wstring& cmdLine, int taskId, LineCallback onLi
         if (g_activeChildPid == pi.dwProcessId) {
             g_activeChildPid = 0;
             g_activeChildProcess = nullptr;
-            g_activeChildTaskId = 0;
         }
     }
 
-    CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    CloseHandle(hRead);
-    return (taskId > 0 && g_cancelTaskId.load() == taskId) ? -2 : static_cast<int>(exitCode);
-}
+    CloseHandle(pi.hProcess);
 
-std::vector<BYTE> download_thumb_bytes(const std::wstring& thumbUrl) {
-    if (thumbUrl.empty()) return {};
-
-    HINTERNET hInternet = InternetOpenW(
-        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-    if (!hInternet) return {};
-
-    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_KEEP_CONNECTION;
-    if (to_lower_w(thumbUrl).rfind(L"https://", 0) == 0) {
-        flags |= INTERNET_FLAG_SECURE;
-    }
-
-    HINTERNET hUrl = InternetOpenUrlW(hInternet, thumbUrl.c_str(), nullptr, 0, flags, 0);
-    if (!hUrl) {
-        InternetCloseHandle(hInternet);
-        return {};
-    }
-
-    std::vector<BYTE> out;
-    out.reserve(65536);
-    std::array<BYTE, 8192> chunk{};
-    DWORD read = 0;
-    while (InternetReadFile(hUrl, chunk.data(), static_cast<DWORD>(chunk.size()), &read) && read > 0) {
-        if (out.size() + read > 25 * 1024 * 1024) {
-            out.clear();
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    for (auto& t : g_tasks) {
+        if (t.id == task.id) {
+            if (exitCode == 0 && fs::exists(outFile, ec)) {
+                t.state = TaskState::Done;
+                t.percent = 100;
+                t.status = TR(L"Done: ", L"Готово: ") + outFile.filename().wstring();
+            } else {
+                t.state = TaskState::Error;
+                if (!lastErrorLine.empty()) {
+                    t.status = utf8_to_wide(lastErrorLine);
+                } else {
+                    t.status = TR(L"Download failed", L"Ошибка загрузки");
+                }
+            }
             break;
         }
-        out.insert(out.end(), chunk.data(), chunk.data() + read);
     }
-
-    InternetCloseHandle(hUrl);
-    InternetCloseHandle(hInternet);
-    return out;
+    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
 }
 
-std::vector<BYTE> read_file_bytes(const fs::path& filePath) {
-    std::vector<BYTE> bytes;
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD sz = GetFileSize(hFile, nullptr);
-        if (sz > 0 && sz < 25 * 1024 * 1024) {
-            bytes.resize(sz);
-            DWORD read = 0;
-            if (!ReadFile(hFile, bytes.data(), sz, &read, nullptr) || read != sz) {
-                bytes.clear();
+void worker_loop() {
+    while (!s_appExiting.load()) {
+        QueueTask nextTask{};
+        bool hasTask = false;
+        {
+            std::lock_guard<std::mutex> lk(g_queueMutex);
+            for (const auto& t : g_tasks) {
+                if (t.state == TaskState::Queued) {
+                    nextTask = t;
+                    hasTask = true;
+                    break;
+                }
             }
         }
-        CloseHandle(hFile);
-    }
-    return bytes;
-}
 
-std::vector<BYTE> fetch_thumb_via_ytdlp(const std::wstring& url) {
-    if (g_ytdlpPath.empty() || url.empty()) return {};
-    std::error_code ec;
-    fs::path tmpDir = fs::temp_directory_path() / L"VideoDownloaderThumb";
-    fs::create_directories(tmpDir, ec);
-    for (const auto& entry : fs::directory_iterator(tmpDir, ec)) {
-        if (!ec) fs::remove(entry.path(), ec);
-    }
-
-    fs::path tpl = tmpDir / L"thumb";
-    std::wstring cmd = quote_arg(g_ytdlpPath) +
-                       L" --no-warnings --no-playlist --no-check-certificates --ffmpeg-location " +
-                       quote_arg(g_binDir) +
-                       L" --skip-download --write-thumbnail --convert-thumbnails jpg -o " +
-                       quote_arg(tpl.wstring()) + L" " + quote_arg(url);
-    run_process_lines(cmd, 0, [](const std::wstring&) {});
-
-    std::vector<BYTE> bytes;
-    for (const auto& entry : fs::directory_iterator(tmpDir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        std::wstring ext = to_lower_w(entry.path().extension().wstring());
-        if (ext == L".jpg" || ext == L".jpeg" || ext == L".png") {
-            std::vector<BYTE> cand = read_file_bytes(entry.path());
-            IStream* st = nullptr;
-            Gdiplus::Image* testImg = load_image_from_bytes(cand, &st);
-            if (testImg) {
-                delete testImg;
-                if (st) st->Release();
-                bytes = std::move(cand);
-                break;
-            }
-            if (st) st->Release();
+        if (!hasTask) {
+            Sleep(120);
+            continue;
         }
+
+        run_single_download(nextTask);
     }
-
-    for (const auto& entry : fs::directory_iterator(tmpDir, ec)) {
-        if (!ec) fs::remove(entry.path(), ec);
-    }
-    return bytes;
-}
-
-void parse_available_qualities_from_json(const std::string& jsonStr,
-                                         std::vector<QualityOption>& outVideo,
-                                         std::vector<QualityOption>& outAudio) {
-    outVideo.clear();
-    outAudio.clear();
-
-    outVideo.push_back({TR(L"Best with Audio", L"Лучшее со звуком"), L"bestvideo*+bestaudio/best"});
-
-    std::set<int> heights;
-    size_t pos = 0;
-    while ((pos = jsonStr.find("\"height\"", pos)) != std::string::npos) {
-        pos += 8;
-        while (pos < jsonStr.size() && (jsonStr[pos] == ' ' || jsonStr[pos] == ':' || jsonStr[pos] == '\t')) ++pos;
-        int h = 0;
-        bool hasDigit = false;
-        while (pos < jsonStr.size() && jsonStr[pos] >= '0' && jsonStr[pos] <= '9') {
-            h = h * 10 + (jsonStr[pos] - '0');
-            hasDigit = true;
-            ++pos;
-        }
-        if (hasDigit && h >= 144 && h <= 2160) heights.insert(h);
-    }
-
-    if (heights.empty()) {
-        heights.insert({1080, 720, 480, 360});
-    }
-
-    for (auto it = heights.rbegin(); it != heights.rend(); ++it) {
-        int h = *it;
-        std::wstring lbl = std::to_wstring(h) + L"p";
-        std::wstring sel = L"bestvideo[height<=" + std::to_wstring(h) + L"]+bestaudio/best[height<=" + std::to_wstring(h) + L"]/best";
-        outVideo.push_back({lbl, sel});
-    }
-
-    outAudio.push_back({TR(L"Best Quality", L"Лучшее качество"), L"bestaudio/best"});
-
-    std::set<int> bitrates;
-    const char* brKeys[] = {"\"abr\"", "\"tbr\""};
-    for (const char* k : brKeys) {
-        size_t kLen = std::strlen(k);
-        size_t p = 0;
-        while ((p = jsonStr.find(k, p)) != std::string::npos) {
-            p += kLen;
-            while (p < jsonStr.size() && (jsonStr[p] == ' ' || jsonStr[p] == ':' || jsonStr[p] == '\t')) ++p;
-            double val = std::strtod(jsonStr.c_str() + p, nullptr);
-            int br = static_cast<int>(val + 0.5);
-            if (br >= 32 && br <= 512) bitrates.insert(br);
-        }
-    }
-
-    if (bitrates.empty()) {
-        bitrates.insert({320, 192, 128});
-    }
-
-    for (auto it = bitrates.rbegin(); it != bitrates.rend(); ++it) {
-        int br = *it;
-        outAudio.push_back({std::to_wstring(br) + L" kbps", L"bestaudio[abr<=" + std::to_wstring(br) + L"]/bestaudio/best"});
-    }
+    s_workerRunning = false;
 }
 
 } // namespace
 
 std::wstring trim_w(const std::wstring& s) {
-    size_t a = 0;
-    while (a < s.size() && iswspace(s[a])) ++a;
-    size_t b = s.size();
-    while (b > a && iswspace(s[b - 1])) --b;
-    return s.substr(a, b - a);
-}
-
-std::wstring to_lower_w(const std::wstring& s) {
-    std::wstring out = s;
-    std::transform(out.begin(), out.end(), out.begin(), ::towlower);
-    return out;
+    size_t b = 0;
+    while (b < s.size() && std::iswspace(s[b])) ++b;
+    size_t e = s.size();
+    while (e > b && std::iswspace(s[e - 1])) --e;
+    return s.substr(b, e - b);
 }
 
 std::wstring default_save_dir() {
-    wchar_t path[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, path))) {
-        return (fs::path(path) / L"Downloads").wstring();
+    PWSTR pszDownloads = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &pszDownloads)) && pszDownloads) {
+        std::wstring out(pszDownloads);
+        CoTaskMemFree(pszDownloads);
+        return out;
     }
-    wchar_t envBuf[MAX_PATH]{};
-    DWORD got = GetEnvironmentVariableW(L"USERPROFILE", envBuf, MAX_PATH);
-    if (got > 0 && got < MAX_PATH) {
-        return (fs::path(envBuf) / L"Downloads").wstring();
-    }
-    return fs::current_path().wstring();
+    return exe_dir();
 }
 
-void ensure_tools_extracted() {
-    if (g_ytdlpPath.empty()) g_ytdlpPath = extract_resource(IDR_YTDLP_EXE, L"yt-dlp.exe", false);
-    if (g_ffmpegPath.empty()) g_ffmpegPath = extract_resource(IDR_FFMPEG_EXE, L"ffmpeg.exe", false);
+Gdiplus::Image* load_image_from_bytes(const std::vector<BYTE>& data, IStream** outStream) {
+    if (data.empty()) return nullptr;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, data.size());
+    if (!hMem) return nullptr;
+    void* ptr = GlobalLock(hMem);
+    if (!ptr) {
+        GlobalFree(hMem);
+        return nullptr;
+    }
+    memcpy(ptr, data.data(), data.size());
+    GlobalUnlock(hMem);
+
+    IStream* pStream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(hMem, TRUE, &pStream)) || !pStream) {
+        GlobalFree(hMem);
+        return nullptr;
+    }
+
+    Gdiplus::Image* img = Gdiplus::Image::FromStream(pStream, FALSE);
+    if (!img || img->GetLastStatus() != Gdiplus::Ok) {
+        delete img;
+        pStream->Release();
+        return nullptr;
+    }
+
+    if (outStream) {
+        *outStream = pStream;
+    } else {
+        pStream->Release();
+    }
+    return img;
 }
 
 void terminate_process_tree_by_pid(DWORD rootPid) {
     if (rootPid == 0) return;
-
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnap != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(hSnap, &pe)) {
-            do {
-                if (pe.th32ParentProcessID == rootPid && pe.th32ProcessID != 0) {
-                    terminate_process_tree_by_pid(pe.th32ProcessID);
-                }
-            } while (Process32NextW(hSnap, &pe));
-        }
-        CloseHandle(hSnap);
-    }
+    if (hSnap == INVALID_HANDLE_VALUE) return;
 
-    HANDLE hChild = OpenProcess(PROCESS_TERMINATE, FALSE, rootPid);
-    if (hChild) {
-        TerminateProcess(hChild, 1);
-        CloseHandle(hChild);
-    }
-}
-
-void remove_single_task(int taskId) {
-    if (taskId <= 0) return;
-
-    std::wstring targetBase;
-    bool wasDownloading = false;
-
-    {
-        std::lock_guard<std::mutex> lk(g_queueMutex);
-        for (auto it = g_tasks.begin(); it != g_tasks.end(); ++it) {
-            if (it->id == taskId) {
-                targetBase = it->targetFileNoExt;
-                wasDownloading = (it->state == TaskState::Downloading);
-                g_tasks.erase(it);
-                break;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(hSnap, &pe)) {
+        do {
+            if (pe.th32ParentProcessID == rootPid && pe.th32ProcessID != rootPid) {
+                terminate_process_tree_by_pid(pe.th32ProcessID);
             }
-        }
+        } while (Process32NextW(hSnap, &pe));
     }
+    CloseHandle(hSnap);
 
-    if (wasDownloading) {
-        g_cancelTaskId = taskId;
-        DWORD pidToKill = 0;
-        HANDLE hProcToKill = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(g_procMutex);
-            if (g_activeChildTaskId == taskId) {
-                pidToKill = g_activeChildPid;
-                hProcToKill = g_activeChildProcess;
-            }
-        }
-        if (pidToKill != 0) terminate_process_tree_by_pid(pidToKill);
-        if (hProcToKill) TerminateProcess(hProcToKill, 1);
+    HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, rootPid);
+    if (hProc) {
+        TerminateProcess(hProc, 1);
+        CloseHandle(hProc);
     }
-
-    cleanup_temp_fragments_for_base(targetBase);
-
-    if (g_popupHwnd && IsWindow(g_popupHwnd)) {
-        auto* pData = reinterpret_cast<TaskDetailsPopupData*>(GetWindowLongPtrW(g_popupHwnd, GWLP_USERDATA));
-        if (pData && pData->taskId == taskId) {
-            DestroyWindow(g_popupHwnd);
-            g_popupHwnd = nullptr;
-        }
-    }
-
-    update_add_button_label();
-    InvalidateRect(g_hwnd, nullptr, FALSE);
-    if (!g_workerRunning.load()) {
-        run_queue_worker();
-    }
-}
-
-Gdiplus::Image* load_image_from_bytes(const std::vector<BYTE>& bytes, IStream** outStream) {
-    if (outStream) *outStream = nullptr;
-    if (bytes.empty()) return nullptr;
-
-    HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
-    if (!hGlobal) return nullptr;
-
-    void* ptr = GlobalLock(hGlobal);
-    if (!ptr) {
-        GlobalFree(hGlobal);
-        return nullptr;
-    }
-    std::memcpy(ptr, bytes.data(), bytes.size());
-    GlobalUnlock(hGlobal);
-
-    IStream* st = nullptr;
-    if (FAILED(CreateStreamOnHGlobal(hGlobal, TRUE, &st)) || !st) {
-        GlobalFree(hGlobal);
-        return nullptr;
-    }
-
-    Gdiplus::Image* img = Gdiplus::Image::FromStream(st);
-    if (!img || img->GetLastStatus() != Gdiplus::Ok) {
-        delete img;
-        st->Release();
-        return nullptr;
-    }
-
-    if (outStream) *outStream = st;
-    else st->Release();
-    return img;
 }
 
 void start_fetch_metadata(const std::wstring& url) {
-    if (g_fetchingMeta.load() || url.empty()) return;
-
     g_fetchingMeta = true;
     std::thread([url]() {
-        ensure_tools_extracted();
-
         auto* res = new MetaResult();
         res->source_url = url;
-        res->platform = TR(L"SOURCE: ", L"ИСТОЧНИК: ") + detect_platform(url);
 
-        std::string jsonOut;
-        jsonOut.reserve(65536);
-        std::wstring jsonCmd = quote_arg(g_ytdlpPath) +
-                                L" --no-warnings --no-playlist --no-check-certificates --skip-download --dump-single-json "
-                                + quote_arg(url);
-
-        int jCode = run_process_lines(jsonCmd, 0, [&](const std::wstring& line) {
-            std::string u8 = wide_to_utf8(line);
-            if (u8.find("ERROR:") != std::string::npos && res->error_msg.empty()) {
-                res->error_msg = line;
+        std::wstring lowUrl = to_lower_w(url);
+        if (lowUrl.find(L"spotify.com") != std::wstring::npos || lowUrl.find(L"spotify:") == 0) {
+            res->ok = false;
+            res->platform = L"SOURCE: Spotify";
+            res->error_msg = TR(L"Spotify is not supported", L"Spotify не поддерживается");
+            parse_formats_and_qualities("", *res);
+            if (g_hwnd && IsWindow(g_hwnd)) {
+                PostMessageW(g_hwnd, WM_APP_META_DONE, 0, reinterpret_cast<LPARAM>(res));
             } else {
-                jsonOut += u8;
+                delete res;
+                g_fetchingMeta = false;
             }
-        });
+            return;
+        }
 
-        auto extractJsonStr = [&](const std::string& key) -> std::wstring {
-            std::regex re("\"" + key + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-            std::smatch m;
-            if (std::regex_search(jsonOut, m, re)) {
-                return decode_json_string(m[1].str());
+        std::wstring toolsDir = ensure_tools_extracted();
+        fs::path ytdlpExe = fs::path(toolsDir) / L"yt-dlp.exe";
+
+        std::wstring cmd = quote_arg(ytdlpExe.wstring()) +
+                           L" --no-playlist --no-warnings -J " + quote_arg(url);
+
+        DWORD exitCode = 1;
+        std::string json = run_process_capture_stdout(cmd, &exitCode);
+
+        if (exitCode == 0 && !json.empty()) {
+            res->ok = true;
+            res->platform = TR(L"SOURCE: ", L"ИСТОЧНИК: ") + detect_platform_from_metadata(json);
+
+            res->title = extract_json_wstring(json, "title");
+            res->uploader = extract_json_wstring(json, "uploader");
+            if (res->uploader.empty()) res->uploader = extract_json_wstring(json, "channel");
+            long long durSec = extract_json_ll(json, "duration");
+            res->duration = format_duration_sec(durSec);
+
+            std::wstring thumbUrl = extract_json_wstring(json, "thumbnail");
+            if (!thumbUrl.empty()) {
+                res->thumb_bytes = download_url_bytes(thumbUrl);
             }
-            return L"";
-        };
+            if (res->thumb_bytes.empty()) {
+                res->thumb_bytes = fetch_thumbnail_via_ytdlp(url);
+            }
 
-        res->title = extractJsonStr("title");
-        res->uploader = extractJsonStr("uploader");
-        std::wstring durStr = extractJsonStr("duration_string");
-        if (!durStr.empty() && durStr.find(L':') != std::wstring::npos) {
-            res->duration = durStr;
+            collect_track_variants(json, *res);
+            parse_formats_and_qualities(json, *res);
         } else {
-            std::regex dRe("\"duration\"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)");
-            std::smatch dm;
-            if (std::regex_search(jsonOut, dm, dRe)) {
-                int sec = static_cast<int>(std::atof(dm[1].str().c_str()) + 0.5);
-                res->duration = format_seconds(sec);
-            } else {
-                res->duration = durStr.empty() ? L"—" : durStr;
-            }
-        }
-        res->thumb_url = extractJsonStr("thumbnail");
-
-        parse_available_qualities_from_json(jsonOut, res->video_qualities, res->audio_qualities);
-
-        auto tryLoadValidImage = [&](const std::vector<BYTE>& b) -> bool {
-            if (b.empty()) return false;
-            IStream* st = nullptr;
-            Gdiplus::Image* testImg = load_image_from_bytes(b, &st);
-            if (testImg) {
-                delete testImg;
-                if (st) st->Release();
-                return true;
-            }
-            if (st) st->Release();
-            return false;
-        };
-
-        if (!res->thumb_url.empty()) {
-            std::vector<BYTE> cand = download_thumb_bytes(res->thumb_url);
-            if (tryLoadValidImage(cand)) res->thumb_bytes = std::move(cand);
+            res->ok = false;
+            res->platform = TR(L"SOURCE: -", L"ИСТОЧНИК: -");
+            std::wstring errLine = trim_w(utf8_to_wide(json));
+            if (errLine.size() > 160) errLine = errLine.substr(errLine.size() - 160);
+            res->error_msg = errLine;
+            parse_formats_and_qualities("", *res);
         }
 
-        if (res->thumb_bytes.empty()) {
-            std::wstring vidId = extract_youtube_id(url);
-            if (vidId.empty()) vidId = extractJsonStr("id");
-            if (!vidId.empty() && vidId.size() == 11) {
-                const wchar_t* sizes[] = {L"hqdefault.jpg", L"mqdefault.jpg", L"sddefault.jpg"};
-                for (const wchar_t* sz : sizes) {
-                    std::vector<BYTE> cand = download_thumb_bytes(L"https://i.ytimg.com/vi/" + vidId + L"/" + sz);
-                    if (tryLoadValidImage(cand)) {
-                        res->thumb_bytes = std::move(cand);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (res->thumb_bytes.empty()) {
-            res->thumb_bytes = fetch_thumb_via_ytdlp(url);
-        }
-
-        res->ok = (!res->title.empty()) || (jCode == 0 && !jsonOut.empty());
-        if (!res->ok && res->error_msg.empty()) {
-            res->error_msg = TR(L"yt-dlp error (code ", L"Ошибка yt-dlp (код ") + std::to_wstring(jCode) + L")";
-        }
-        PostMessageW(g_hwnd, WM_APP_META_DONE, 0, reinterpret_cast<LPARAM>(res));
-    }).detach();
-}
-
-void run_queue_worker() {
-    if (g_workerRunning.exchange(true)) return;
-
-    std::thread([]() {
-        ensure_tools_extracted();
-
-        while (true) {
-            int taskId = -1;
-            std::wstring url, ytArgs, saveDir, targetBase;
-
-            {
-                std::lock_guard<std::mutex> lk(g_queueMutex);
-                for (auto& t : g_tasks) {
-                    if (t.state == TaskState::Queued) {
-                        t.state = TaskState::Downloading;
-                        t.status = TR(L"Starting...", L"Запуск...");
-                        taskId = t.id;
-                        url = t.url;
-                        ytArgs = t.ytArgs;
-                        saveDir = t.saveDir;
-                        targetBase = t.targetFileNoExt;
-                        break;
-                    }
-                }
-            }
-
-            if (taskId == -1) {
-                g_workerRunning = false;
-                post_queue_update_throttled(true);
-                break;
-            }
-
-            post_queue_update_throttled(true);
-
-            std::wstring outTpl = targetBase + L".%(ext)s";
-            std::wstring fullCmd = quote_arg(g_ytdlpPath) +
-                                   L" --newline --no-warnings --no-playlist --no-check-certificates --no-overwrites --no-continue --ffmpeg-location " +
-                                   quote_arg(g_binDir) + L" " + ytArgs +
-                                   L" -o " + quote_arg(outTpl) + L" " + quote_arg(url);
-
-            std::wregex pctRe(L"\\[download\\]\\s+([0-9]+(?:\\.[0-9]+)?)%");
-            std::wregex spdRe(L"(?:at|~)\\s*([0-9]+(?:\\.[0-9]+)?\\s*[KMG]i?B/s)");
-            std::wregex etaRe(L"ETA\\s+([0-9:]+|Unknown)");
-            std::wstring lastError;
-
-            int code = run_process_lines(fullCmd, taskId, [&](const std::wstring& line) {
-                if (g_cancelTaskId.load() == taskId) return;
-                std::wsmatch m;
-                if (std::regex_search(line, m, pctRe)) {
-                    double pct = std::wcstod(m[1].str().c_str(), nullptr);
-                    std::wstring spd, eta;
-                    std::wsmatch sm, em;
-                    if (std::regex_search(line, sm, spdRe)) spd = trim_w(sm[1].str());
-                    if (std::regex_search(line, em, etaRe)) eta = trim_w(em[1].str());
-
-                    std::wstring info = TR(L"Speed: ", L"Скорость: ") + (spd.empty() ? L"—" : spd);
-                    if (!eta.empty()) info += TR(L"  •  ETA: ", L"  •  Осталось: ") + eta;
-
-                    bool changed = false;
-                    {
-                        std::lock_guard<std::mutex> lk(g_queueMutex);
-                        for (auto& t : g_tasks) {
-                            if (t.id == taskId && t.state == TaskState::Downloading) {
-                                int newPct = std::clamp(static_cast<int>(pct + 0.5), 0, 100);
-                                if (t.percent != newPct || t.status != info) {
-                                    t.percent = newPct;
-                                    t.status = info;
-                                    changed = true;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if (changed) post_queue_update_throttled(false);
-                } else if (line.find(L"[Merger]") != std::wstring::npos ||
-                           line.find(L"[ExtractAudio]") != std::wstring::npos ||
-                           line.find(L"[VideoRemuxer]") != std::wstring::npos ||
-                           line.find(L"[Fixup") != std::wstring::npos) {
-                    {
-                        std::lock_guard<std::mutex> lk(g_queueMutex);
-                        for (auto& t : g_tasks) {
-                            if (t.id == taskId && t.state == TaskState::Downloading) {
-                                t.percent = 99;
-                                t.status = TR(L"Merging streams...", L"Склейка звука и видео");
-                                break;
-                            }
-                        }
-                    }
-                    post_queue_update_throttled(true);
-                } else if (line.find(L"ERROR:") != std::wstring::npos && lastError.empty()) {
-                    lastError = line;
-                }
-            });
-
-            if (g_cancelTaskId.load() == taskId || code == -2) {
-                if (g_cancelTaskId.load() == taskId) g_cancelTaskId = 0;
-                cleanup_temp_fragments_for_base(targetBase);
-                post_queue_update_throttled(true);
-                continue;
-            }
-
-            {
-                std::lock_guard<std::mutex> lk(g_queueMutex);
-                for (auto& t : g_tasks) {
-                    if (t.id == taskId) {
-                        if (code == 0) {
-                            t.percent = 100;
-                            t.state = TaskState::Done;
-                            t.status = TR(L"Completed", L"Готово");
-                        } else {
-                            t.state = TaskState::Error;
-                            t.status = lastError.empty() ? TR(L"Download failed", L"Ошибка загрузки") : lastError;
-                        }
-                        break;
-                    }
-                }
-            }
-            post_queue_update_throttled(true);
+        if (g_hwnd && IsWindow(g_hwnd)) {
+            PostMessageW(g_hwnd, WM_APP_META_DONE, 0, reinterpret_cast<LPARAM>(res));
+        } else {
+            delete res;
+            g_fetchingMeta = false;
         }
     }).detach();
 }
 
 void enqueue_download_task(const std::wstring& url,
-                           const std::wstring& saveDirInput,
+                           const std::wstring& saveDir,
                            bool isAudio,
-                           int fmtIdx,
-                           int qualIdx,
-                           const std::wstring& fetchedTitle,
-                           const std::wstring& fetchedUploader,
-                           const std::wstring& fetchedDuration,
-                           const std::vector<BYTE>& fetchedThumb,
-                           const std::vector<QualityOption>& videoQualities,
-                           const std::vector<QualityOption>& audioQualities) {
-    if (url.empty()) return;
+                           int formatIdx,
+                           int qualityIdx,
+                           const std::wstring& langCode,
+                           const std::vector<std::wstring>& selectedLangs,
+                           const std::vector<TrackVariant>& trackVariants,
+                           const std::wstring& title,
+                           const std::wstring& uploader,
+                           const std::wstring& duration,
+                           const std::vector<BYTE>& thumbBytes,
+                           const std::vector<std::wstring>& videoFormats,
+                           const std::vector<std::wstring>& audioFormats,
+                           const std::vector<QualityOption>& videoQuals,
+                           const std::vector<QualityOption>& audioQuals) {
+    QueueTask t{};
+    t.id = s_nextTaskId.fetch_add(1);
+    t.url = url;
+    t.saveDir = saveDir.empty() ? default_save_dir() : saveDir;
+    t.isAudio = isAudio;
+    t.formatIdx = formatIdx;
+    t.qualityIdx = qualityIdx;
+    t.langCode = langCode;
+    t.selectedLangs = selectedLangs;
+    t.trackVariants = trackVariants;
+    t.title = title.empty() ? L"video" : title;
+    t.uploader = uploader;
+    t.duration = duration.empty() ? L"-" : duration;
+    t.thumbBytes = thumbBytes;
+    t.videoFormats = videoFormats;
+    t.audioFormats = audioFormats;
+    t.videoQualities = videoQuals;
+    t.audioQualities = audioQuals;
 
-    std::wstring saveDir = saveDirInput.empty() ? default_save_dir() : saveDirInput;
-    std::error_code ec;
-    fs::create_directories(saveDir, ec);
-    if (ec) {
-        MessageBoxW(g_hwnd, TR(L"Failed to create output folder.", L"Не удалось создать папку для сохранения."), TR(L"Error", L"Ошибка"), MB_ICONERROR);
-        return;
-    }
-
-    std::wstring fmt = L"mp4";
+    bool multiTrack = (!isAudio && selectedLangs.size() > 1);
+    std::wstring fmtStr;
     if (isAudio) {
-        const wchar_t* fmts[] = {L"mp3", L"ogg", L"wav"};
-        fmt = (fmtIdx >= 0 && fmtIdx < 3) ? fmts[fmtIdx] : L"mp3";
+        fmtStr = (formatIdx >= 0 && formatIdx < static_cast<int>(audioFormats.size())) ? audioFormats[formatIdx] : L"mp3";
+    } else if (multiTrack) {
+        fmtStr = L"mkv";
     } else {
-        const wchar_t* fmts[] = {L"mp4", L"mkv", L"webm"};
-        fmt = (fmtIdx >= 0 && fmtIdx < 3) ? fmts[fmtIdx] : L"mp4";
+        fmtStr = (formatIdx >= 0 && formatIdx < static_cast<int>(videoFormats.size())) ? videoFormats[formatIdx] : L"mp4";
     }
 
-    const auto& qList = isAudio ? audioQualities : videoQualities;
-    std::wstring qualLabel = (qualIdx >= 0 && qualIdx < static_cast<int>(qList.size()))
-        ? qList[qualIdx].label
-        : (isAudio ? TR(L"Best Quality", L"Лучшее качество") : TR(L"Best with Audio", L"Лучшее со звуком"));
+    std::wstring qStr = isAudio
+        ? ((qualityIdx >= 0 && qualityIdx < static_cast<int>(audioQuals.size())) ? audioQuals[qualityIdx].label : TR(L"Best", L"Лучшее"))
+        : ((qualityIdx >= 0 && qualityIdx < static_cast<int>(videoQuals.size())) ? videoQuals[qualityIdx].label : TR(L"Best", L"Лучшее"));
 
-    std::wstring ytArgs;
-    std::wstring kindLabel;
-
-    if (isAudio) {
-        std::wstring qVal = L"0";
-        if (fmt == L"mp3") {
-            if (qualLabel.find(L"128") != std::wstring::npos) qVal = L"128K";
-            else if (qualLabel.find(L"192") != std::wstring::npos) qVal = L"192K";
-            else qVal = L"320K";
-        } else if (fmt == L"ogg") {
-            if (qualLabel.find(L"128") != std::wstring::npos) qVal = L"4";
-            else if (qualLabel.find(L"192") != std::wstring::npos) qVal = L"6";
-            else qVal = L"8";
-        }
-        std::wstring fSel = (qualIdx >= 0 && qualIdx < static_cast<int>(qList.size()))
-            ? qList[qualIdx].selector
-            : L"bestaudio/best";
-        ytArgs = L"-f " + quote_arg(fSel) + L" -x --audio-format " + fmt + L" --audio-quality " + qVal;
-        kindLabel = TR(L"AUDIO • ", L"ЗВУК • ") + fmt + L" • " + qualLabel;
-    } else {
-        std::wstring fSel = (qualIdx >= 0 && qualIdx < static_cast<int>(qList.size()))
-            ? qList[qualIdx].selector
-            : L"bestvideo*+bestaudio/best";
-        if (fmt == L"mp4") {
-            ytArgs = L"-f " + quote_arg(fSel) + L" --merge-output-format mp4 --postprocessor-args \"ffmpeg:-c:v copy -c:a aac\"";
-        } else {
-            ytArgs = L"-f " + quote_arg(fSel) + L" --merge-output-format " + fmt;
-        }
-        kindLabel = TR(L"VIDEO • ", L"ВИДЕО • ") + fmt + L" • " + qualLabel;
-    }
-
-    std::wstring displayTitle = !fetchedTitle.empty() ? fetchedTitle : url;
-    std::wstring uniqueBase = reserve_unique_base_path(saveDir, displayTitle, fmt);
-    std::wstring finalStem = fs::path(uniqueBase).filename().wstring();
+    t.kindLabel = build_kind_label(isAudio, fmtStr, qStr, selectedLangs, langCode);
+    t.status = TR(L"Queued", L"В очереди");
+    t.percent = 0;
+    t.state = TaskState::Queued;
 
     {
         std::lock_guard<std::mutex> lk(g_queueMutex);
-        QueueTask t;
-        t.id = g_nextTaskId++;
-        t.url = url;
-        t.title = finalStem;
-        t.uploader = fetchedUploader.empty() ? L"—" : fetchedUploader;
-        t.duration = fetchedDuration.empty() ? L"—" : fetchedDuration;
-        t.kindLabel = kindLabel;
-        t.saveDir = saveDir;
-        t.targetFileNoExt = uniqueBase;
-        t.ytArgs = ytArgs;
-        t.percent = 0;
-        t.status = TR(L"Queued", L"В очереди");
-        t.state = TaskState::Queued;
-        t.thumbBytes = fetchedThumb;
-        g_tasks.push_back(t);
+        g_tasks.push_back(std::move(t));
     }
 
-    InvalidateRect(g_hwnd, nullptr, FALSE);
-    run_queue_worker();
+    if (!s_workerRunning.exchange(true)) {
+        if (s_workerThread.joinable()) s_workerThread.join();
+        s_workerThread = std::thread(worker_loop);
+    }
+
+    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+}
+
+void update_queued_task_tracks(int taskId, const std::vector<std::wstring>& newLangs) {
+    {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        for (auto& t : g_tasks) {
+            if (t.id == taskId && t.state == TaskState::Queued) {
+                t.selectedLangs = newLangs;
+                t.langCode = newLangs.empty() ? L"" : newLangs.front();
+
+                bool multiTrack = (!t.isAudio && t.selectedLangs.size() > 1);
+                if (multiTrack) {
+                    int mkvIdx = -1;
+                    for (size_t i = 0; i < t.videoFormats.size(); ++i) {
+                        if (to_lower_w(t.videoFormats[i]) == L"mkv") {
+                            mkvIdx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    if (mkvIdx >= 0) t.formatIdx = mkvIdx;
+                }
+
+                std::wstring fmtStr;
+                if (t.isAudio) {
+                    fmtStr = (t.formatIdx >= 0 && t.formatIdx < static_cast<int>(t.audioFormats.size())) ? t.audioFormats[t.formatIdx] : L"mp3";
+                } else if (multiTrack) {
+                    fmtStr = L"mkv";
+                } else {
+                    fmtStr = (t.formatIdx >= 0 && t.formatIdx < static_cast<int>(t.videoFormats.size())) ? t.videoFormats[t.formatIdx] : L"mp4";
+                }
+
+                std::wstring qStr = t.isAudio
+                    ? ((t.qualityIdx >= 0 && t.qualityIdx < static_cast<int>(t.audioQualities.size())) ? t.audioQualities[t.qualityIdx].label : TR(L"Best", L"Лучшее"))
+                    : ((t.qualityIdx >= 0 && t.qualityIdx < static_cast<int>(t.videoQualities.size())) ? t.videoQualities[t.qualityIdx].label : TR(L"Best", L"Лучшее"));
+
+                t.kindLabel = build_kind_label(t.isAudio, fmtStr, qStr, t.selectedLangs, t.langCode);
+                break;
+            }
+        }
+    }
+    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+}
+
+void remove_single_task(int taskId) {
+    {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        g_tasks.erase(std::remove_if(g_tasks.begin(), g_tasks.end(),
+                                     [taskId](const QueueTask& t) { return t.id == taskId; }),
+                      g_tasks.end());
+    }
+    update_add_button_label();
+    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+}
+
+void shutdown_downloader_workers() {
+    s_appExiting = true;
+    if (s_workerThread.joinable()) {
+        s_workerThread.join();
+    }
 }

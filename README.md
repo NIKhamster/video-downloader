@@ -9,7 +9,7 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-181A1F?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-76B900?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v1.0-76B900?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v1.2-76B900?style=flat-square)
 
 ## Preview
 ![Main Window](assets/screenshot.png)
@@ -17,7 +17,8 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 ## Features
 - Fetch video metadata, preview thumbnails, available resolutions, and audio bitrates
 - Download video (`mp4`, `mkv`, `webm`) or extract audio (`mp3`, `ogg`, `wav`)
-- Queue system with progress tracking, stream merging status, and automatic filename numbering
+- Multi-track audio selection with automatic `mkv` container muxing and `ISO 639-2` track language/title metadata
+- Queue system with progress tracking, double-click download details, and automatic filename numbering
 - English and Russian `x64` builds (`VideoDownloader_EN_x64.exe` / `VideoDownloader_RU_x64.exe`)
 
 ## Build

@@ -21,6 +21,7 @@ struct TaskDetailsPopupData {
     QueueTask task;
     Gdiplus::Image* img = nullptr;
     IStream* stream = nullptr;
+    RECT authorLinkRect{};
     RECT ytdlpLinkRect{};
     RECT ffmpegLinkRect{};
 };
