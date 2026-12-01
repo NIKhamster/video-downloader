@@ -4,6 +4,101 @@
 #include <map>
 #include <string>
 
+#ifdef APP_LANG_RU
+constexpr bool kIsRussianUi = true;
+#else
+constexpr bool kIsRussianUi = false;
+#endif
+
+constexpr const wchar_t* tr_str(const wchar_t* en, const wchar_t* ru) {
+    return kIsRussianUi ? ru : en;
+}
+
+#ifndef TR
+#define TR(en, ru) tr_str((en), (ru))
+#endif
+
+namespace AppLinks {
+constexpr const wchar_t* AuthorGitHub = L"https://github.com/NIKhamster";
+constexpr const wchar_t* YtDlpReleases = L"https://github.com/yt-dlp/yt-dlp/releases/latest";
+constexpr const wchar_t* FfmpegBuilds = L"https://www.gyan.dev/ffmpeg/builds/";
+}
+
+namespace AppText {
+constexpr const wchar_t* MainWindowTitle =
+    TR(L"Video Downloader - Version v1.3", L"Video Downloader - Версия v1.3");
+
+constexpr const wchar_t* UrlPlaceholder = TR(L"Paste link", L"Вставь ссылку");
+constexpr const wchar_t* FetchInfoBtn = TR(L"Fetch Info", L"Получить инфо");
+constexpr const wchar_t* SourcePrefix = TR(L"SOURCE: ", L"ИСТОЧНИК: ");
+constexpr const wchar_t* DefaultSource = TR(L"SOURCE: -", L"ИСТОЧНИК: -");
+constexpr const wchar_t* FetchingSource = TR(L"SOURCE: ...", L"ИСТОЧНИК: ...");
+constexpr const wchar_t* DefaultTitle = TR(L"Paste a link and click Fetch Info", L"Вставь ссылку и нажми Получить инфо");
+constexpr const wchar_t* FetchingTitle = TR(L"Fetching video info", L"Подгрузка данных о видео");
+constexpr const wchar_t* FetchingSubtitle = TR(L"Please wait", L"Подожди пару секунд");
+constexpr const wchar_t* UntitledVideo = TR(L"Untitled", L"Без названия");
+constexpr const wchar_t* AuthorPrefix = TR(L"Author: ", L"Автор: ");
+constexpr const wchar_t* DurationPrefix = TR(L"Duration: ", L"Длительность: ");
+constexpr const wchar_t* ThumbnailPlaceholder = TR(L"THUMBNAIL", L"ОБЛОЖКА");
+constexpr const wchar_t* LinkShort = TR(L"Link", L"Ссылка");
+constexpr const wchar_t* EmptyUrlError = TR(L"Paste a link first", L"Сначала вставь ссылку");
+constexpr const wchar_t* InvalidUrlError = TR(L"Link not working", L"Ссылка не рабочая");
+constexpr const wchar_t* FetchFailedTitle = TR(L"Failed to fetch info", L"Не удалось получить данные");
+constexpr const wchar_t* FetchFailedFallback = TR(L"Link not working", L"Ссылка не рабочая");
+constexpr const wchar_t* SpotifyUnsupported = TR(L"Spotify is not supported", L"Spotify не поддерживается");
+constexpr const wchar_t* UnknownPlatform = TR(L"Unknown", L"Неизвестно");
+
+constexpr const wchar_t* AudioOnlyRadio = TR(L"Audio Only", L"Только звук");
+constexpr const wchar_t* VideoAudioRadio = TR(L"Video + Audio", L"Видео со звуком");
+constexpr const wchar_t* TrackSingleBtn = TR(L"Track", L"Дорожка");
+constexpr const wchar_t* TracksMultiBtn = TR(L"Tracks", L"Дорожки");
+constexpr const wchar_t* AudioFormatLbl = TR(L"Audio Format", L"Формат звука");
+constexpr const wchar_t* AudioQualityLbl = TR(L"Audio Quality", L"Качество звука");
+constexpr const wchar_t* VideoFormatLbl = TR(L"Video Format", L"Формат видео");
+constexpr const wchar_t* VideoQualityLbl = TR(L"Resolution", L"Разрешение");
+constexpr const wchar_t* BestAudioQuality = TR(L"Best Quality", L"Лучшее качество");
+constexpr const wchar_t* BestVideoQuality = TR(L"Best with Audio", L"Лучшее со звуком");
+constexpr const wchar_t* BestShort = TR(L"Best", L"Лучшее");
+
+constexpr const wchar_t* BrowseFolderBtn = TR(L"Browse", L"Папка");
+constexpr const wchar_t* OpenFolderBtn = TR(L"Open", L"Открыть");
+constexpr const wchar_t* BrowseDialogTitle = TR(L"Select Output Folder", L"Выбери папку для сохранения");
+constexpr const wchar_t* AddToQueueBtn = TR(L"Download", L"Скачать");
+constexpr const wchar_t* AddAnotherBtn = TR(L"Add Task", L"Добавить ещё");
+
+constexpr const wchar_t* QueueHeaderPrefix = TR(L"DOWNLOADS (", L"ЗАГРУЗКИ (");
+constexpr const wchar_t* QueueEmptyText = TR(
+    L"No active or finished tasks yet",
+    L"Пока пусто - вставь ссылку справа и нажми Получить инфо"
+);
+constexpr const wchar_t* KindAudio = TR(L"AUDIO", L"ЗВУК");
+constexpr const wchar_t* KindVideo = TR(L"VIDEO", L"ВИДЕО");
+constexpr const wchar_t* TracksCountSuffix = TR(L" tracks", L" дор.");
+constexpr const wchar_t* QueuedStatus = TR(L"Starting", L"Запускается");
+constexpr const wchar_t* StartingStatus = TR(L"Downloading", L"Загрузка");
+constexpr const wchar_t* DoneStatusPrefix = TR(L"Done: ", L"Готово: ");
+constexpr const wchar_t* DownloadFailedStatus = TR(L"Download failed", L"Ошибка загрузки");
+constexpr const wchar_t* PipeErrorStatus = TR(L"Failed to create pipe", L"Ошибка создания канала вывода");
+constexpr const wchar_t* YtdlpStartErrorStatus = TR(L"Failed to start yt-dlp.exe", L"Не удалось запустить yt-dlp.exe");
+
+constexpr const wchar_t* TrackPickerTitle = TR(L"Select Tracks / Language", L"Выбор дорожек и языка");
+constexpr const wchar_t* TrackPickerHeader = TR(L"Choose Audio Tracks", L"Выбери дорожки");
+constexpr const wchar_t* DefaultAutoTrack = TR(L"Default / Auto", L"По умолчанию / Авто");
+constexpr const wchar_t* SelectedPrefix = TR(L"Selected: ", L"Выбрано: ");
+constexpr const wchar_t* MultiMkvSuffix = TR(L" tracks -> MKV only", L" дор. -> только MKV");
+constexpr const wchar_t* SelectedDefaultAuto = TR(L"Selected: Default / Auto", L"Выбрано: По умолчанию / Авто");
+constexpr const wchar_t* ApplySelectionBtn = TR(L"Apply Selection", L"Применить выбор");
+constexpr const wchar_t* SelectedTrackTipPrefix = TR(L"Selected track: ", L"Выбранная дорожка: ");
+constexpr const wchar_t* SelectedTracksTipPrefix = TR(L"Selected tracks: ", L"Выбранные дорожки: ");
+
+constexpr const wchar_t* TaskDetailsTitle = TR(L"Download Details", L"Информация о загрузке");
+constexpr const wchar_t* NoThumbnailText = TR(L"No Thumbnail", L"Нет превью");
+constexpr const wchar_t* SaveToPrefix = TR(L"Save to: ", L"Куда сохранять: ");
+constexpr const wchar_t* TracksFieldPrefix = TR(L"Tracks: ", L"Дорожки: ");
+constexpr const wchar_t* FormatFieldPrefix = TR(L"Format: ", L"Формат: ");
+constexpr const wchar_t* ByPrefix = TR(L"By ", L"От ");
+}
+
 inline std::wstring lang_to_lower_w(std::wstring s) {
     for (wchar_t& c : s) {
         c = static_cast<wchar_t>(std::towlower(c));
@@ -91,7 +186,7 @@ inline std::wstring to_iso639_2_lang(const std::wstring& rawCode) {
     return base;
 }
 
-inline std::wstring lookup_language_display_name(const std::wstring& rawCode, bool ruUi) {
+inline std::wstring lookup_language_display_name(const std::wstring& rawCode, bool ruUi = kIsRussianUi) {
     std::wstring low = lang_to_lower_w(lang_trim_w(rawCode));
     if (low.empty() || low == L"none" || low == L"und" || low == L"unknown") return L"";
 
@@ -316,7 +411,6 @@ inline std::wstring lookup_language_display_name(const std::wstring& rawCode, bo
         {L"za", {L"Zhuang", L"Чжуанский"}},
         {L"zh", {L"Chinese", L"Китайский"}},
         {L"zu", {L"Zulu", L"Зулу"}},
-        // 3-буквенные коды ISO 639-2
         {L"eng", {L"English", L"Английский"}},
         {L"rus", {L"Russian", L"Русский"}},
         {L"deu", {L"German", L"Немецкий"}},

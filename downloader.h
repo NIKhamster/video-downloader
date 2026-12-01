@@ -1,5 +1,7 @@
 #pragma once
 
+#ifndef RC_INVOKED
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -13,16 +15,15 @@
 #include <string>
 #include <vector>
 
-#define WM_APP_META_DONE (WM_APP + 101)
-#define WM_APP_QUEUE_UPDATE (WM_APP + 102)
+constexpr UINT WM_APP_META_DONE = WM_APP + 1;
+constexpr UINT WM_APP_QUEUE_UPDATE = WM_APP + 2;
 
-#if defined(APP_LANG_EN)
-#define TR(en_str, ru_str) (en_str)
-#elif defined(APP_LANG_RU)
-#define TR(en_str, ru_str) (ru_str)
-#else
-#define TR(en_str, ru_str) (en_str)
-#endif
+enum class TaskState {
+    Queued,
+    Downloading,
+    Done,
+    Error
+};
 
 struct QualityOption {
     std::wstring label;
@@ -42,21 +43,12 @@ struct MetaResult {
     std::wstring uploader;
     std::wstring duration;
     std::wstring error_msg;
-    std::wstring selected_lang;
-    std::vector<std::wstring> selected_langs;
     std::vector<BYTE> thumb_bytes;
     std::vector<std::wstring> video_formats;
     std::vector<std::wstring> audio_formats;
     std::vector<QualityOption> video_qualities;
     std::vector<QualityOption> audio_qualities;
     std::vector<TrackVariant> track_variants;
-};
-
-enum class TaskState {
-    Queued,
-    Downloading,
-    Done,
-    Error
 };
 
 struct QueueTask {
@@ -86,6 +78,7 @@ struct QueueTask {
 };
 
 extern std::atomic<bool> g_fetchingMeta;
+extern std::atomic<int> g_fetchMetaProgress;
 extern std::mutex g_queueMutex;
 extern std::vector<QueueTask> g_tasks;
 
@@ -95,9 +88,9 @@ extern HANDLE g_activeChildProcess;
 
 std::wstring trim_w(const std::wstring& s);
 std::wstring default_save_dir();
-Gdiplus::Image* load_image_from_bytes(const std::vector<BYTE>& data, IStream** outStream);
-
+Gdiplus::Image* load_image_from_bytes(const std::vector<BYTE>& data, IStream** outStream = nullptr);
 void terminate_process_tree_by_pid(DWORD rootPid);
+
 void start_fetch_metadata(const std::wstring& url);
 void enqueue_download_task(const std::wstring& url,
                            const std::wstring& saveDir,
@@ -118,3 +111,5 @@ void enqueue_download_task(const std::wstring& url,
 void update_queued_task_tracks(int taskId, const std::vector<std::wstring>& newLangs);
 void remove_single_task(int taskId);
 void shutdown_downloader_workers();
+
+#endif // RC_INVOKED

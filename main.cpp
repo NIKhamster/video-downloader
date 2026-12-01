@@ -1,74 +1,67 @@
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
-#include <objidl.h>
 #include <commctrl.h>
-#include <gdiplus.h>
 #include <dwmapi.h>
-#include <algorithm>
-#include "theme.h"
+#include <gdiplus.h>
 #include "downloader.h"
+#include "localization.h"
 #include "ui.h"
+#include "visual.h"
 
 namespace {
-#if defined(APP_LANG_RU)
-constexpr wchar_t kMainWndTitle[] = L"Video Downloader - Версия v1.2";
-#else
-constexpr wchar_t kMainWndTitle[] = L"Video Downloader - Version v1.2";
-#endif
-} // namespace
+constexpr wchar_t kMainWindowClass[] = L"VideoDownloaderMainWnd";
+}
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     enable_high_dpi();
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    g_dpi = get_hwnd_dpi(nullptr);
 
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
     InitCommonControlsEx(&icc);
 
-    ULONG_PTR gdiplusToken = 0;
-    Gdiplus::GdiplusStartupInput gdipInput{};
-    Gdiplus::GdiplusStartup(&gdiplusToken, &gdipInput, nullptr);
+    Gdiplus::GdiplusStartupInput gdipInput;
+    ULONG_PTR gdipToken = 0;
+    Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr);
 
-    load_app_icons(hInst);
+    load_app_icons(hInstance);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInst;
+    wc.hInstance = hInstance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = g_appIcon;
     wc.hIconSm = g_appIconSm;
-    wc.lpszClassName = L"VideoDownloaderGuiClass";
-    RegisterClassExW(&wc);
+    wc.lpszClassName = kMainWindowClass;
 
-    UINT initDpi = get_hwnd_dpi(nullptr);
-    int winW = MulDiv(880, static_cast<int>(initDpi), 96);
-    int winH = MulDiv(480, static_cast<int>(initDpi), 96);
+    if (!RegisterClassExW(&wc)) {
+        Gdiplus::GdiplusShutdown(gdipToken);
+        return 1;
+    }
 
-    RECT wr{0, 0, winW, winH};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
-
-    int fullW = wr.right - wr.left;
-    int fullH = wr.bottom - wr.top;
-    int screenW = GetSystemMetrics(SM_CXSCREEN);
-    int screenH = GetSystemMetrics(SM_CYSCREEN);
-    int posX = std::max(0, (screenW - fullW) / 2);
-    int posY = std::max(0, (screenH - fullH) / 2);
+    int winW = s(UiMetrics::MainWinW);
+    int winH = s(UiMetrics::MainWinH);
 
     g_hwnd = CreateWindowExW(
         0,
-        wc.lpszClassName,
-        kMainWndTitle,
-        style,
-        posX, posY,
-        fullW, fullH,
-        nullptr, nullptr, hInst, nullptr
+        kMainWindowClass,
+        AppText::MainWindowTitle,
+        WS_OVERLAPPEDWINDOW & ~(WS_MAXIMIZEBOX | WS_THICKFRAME),
+        CW_USEDEFAULT, CW_USEDEFAULT, winW, winH,
+        nullptr, nullptr, hInstance, nullptr
     );
+
+    if (!g_hwnd) {
+        Gdiplus::GdiplusShutdown(gdipToken);
+        return 1;
+    }
 
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(g_hwnd, 20, &darkMode, sizeof(darkMode));
@@ -77,12 +70,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     UpdateWindow(g_hwnd);
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    Gdiplus::GdiplusShutdown(gdiplusToken);
-    CoUninitialize();
+    shutdown_downloader_workers();
+    Gdiplus::GdiplusShutdown(gdipToken);
     return static_cast<int>(msg.wParam);
 }

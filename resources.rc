@@ -1,8 +1,6 @@
 #define IDI_APP_ICON 1
-#define IDR_YTDLP_EXE  101
-#define IDR_FFMPEG_EXE 102
 
 IDI_APP_ICON ICON "app.ico"
 
-IDR_YTDLP_EXE  RCDATA "yt-dlp.exe"
-IDR_FFMPEG_EXE RCDATA "ffmpeg.exe"
+101 RCDATA "yt-dlp.exe"
+102 RCDATA "ffmpeg.exe"

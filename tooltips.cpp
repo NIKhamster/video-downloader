@@ -1,5 +1,5 @@
 #include "tooltips.h"
-#include "theme.h"
+#include "visual.h"
 #include <algorithm>
 #include <cmath>
 
@@ -89,8 +89,9 @@ LRESULT CALLBACK HoverTooltips::PopupProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 }
 
 void HoverTooltips::paint_popup(HWND hwnd, HDC hdc) {
+    (void)hwnd;
     RECT rc{};
-    GetClientRect(hwnd, &rc);
+    GetClientRect(m_popup, &rc);
     int w = std::max(1, static_cast<int>(rc.right - rc.left));
     int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
 
@@ -113,7 +114,7 @@ void HoverTooltips::paint_popup(HWND hwnd, HDC hdc) {
                     std::max(1.0f, static_cast<float>(h) - bw));
 
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font fTip(&ff, 8.8f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font fTip(&ff, UiMetrics::GdiFontTipPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
     Gdiplus::SolidBrush brText(UiColor::TextMain());
 
     Gdiplus::StringFormat fmt;
@@ -140,7 +141,7 @@ void HoverTooltips::show_at(POINT clientPt, const std::wstring& text) {
     HDC screenDC = GetDC(nullptr);
     Gdiplus::Graphics g(screenDC);
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font fTip(&ff, 8.8f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font fTip(&ff, UiMetrics::GdiFontTipPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
 
     float maxTextW = sf(340.0f);
     Gdiplus::StringFormat fmt;

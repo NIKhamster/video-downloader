@@ -1,16 +1,20 @@
 #include "ui.h"
-#include "theme.h"
+#include "localization.h"
 #include "tooltips.h"
+#include "visual.h"
 #include <shellapi.h>
 #include <commctrl.h>
 #include <shobjidl.h>
 #include <dwmapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
+
+extern std::atomic<int> g_fetchMetaProgress;
 
 namespace fs = std::filesystem;
 
@@ -31,9 +35,12 @@ enum ControlID {
 };
 
 constexpr UINT_PTR IDT_URL_ERROR_FADE = 77;
+constexpr UINT_PTR IDT_FETCH_PULSE = 78;
+constexpr UINT_PTR IDT_CARET_BLINK = 79;
 
 struct TrackPickerState {
     std::wstring title;
+    std::wstring fullTitle;
     std::vector<TrackVariant> variants;
     std::set<std::wstring> checkedCodes;
     int focusIdx = 0;
@@ -49,21 +56,36 @@ struct TrackPickerState {
     RECT thumbRect{};
     bool hasSlider = false;
     RECT okBtnRect{};
+    RECT titleRect{};
+    bool titleClipped = false;
+    HoverTooltips pickerTips;
 };
 
-HWND s_editUrl = nullptr;
+struct GdiTextBox {
+    RECT rect{};
+    std::wstring text;
+    std::wstring placeholder;
+    size_t caretPos = 0;
+    size_t selAnchor = 0;
+    float scrollX = 0.0f;
+    bool focused = false;
+    bool dragging = false;
+    bool isUrl = false;
+};
+
 HWND s_btnFetch = nullptr;
 HWND s_radioAudio = nullptr;
 HWND s_radioVideo = nullptr;
-HWND s_lblFormat = nullptr;
 HWND s_btnFormat = nullptr;
-HWND s_lblQuality = nullptr;
 HWND s_btnQuality = nullptr;
 HWND s_btnTracks = nullptr;
-HWND s_editDir = nullptr;
 HWND s_btnBrowse = nullptr;
 HWND s_btnOpenDir = nullptr;
 HWND s_btnAdd = nullptr;
+
+GdiTextBox s_boxUrl{};
+GdiTextBox s_boxDir{};
+bool s_caretVisible = true;
 
 HoverTooltips s_tips;
 
@@ -77,6 +99,10 @@ std::vector<TrackVariant> s_trackVariants;
 std::wstring s_urlErrorText;
 float s_urlErrorAlpha = 0.0f;
 int s_urlErrorHoldTicks = 0;
+float s_smoothFetchPct = 0.0f;
+float s_previewFadeAlpha = 0.0f;
+bool s_finishingFetchAnim = false;
+MetaResult* s_pendingMetaResult = nullptr;
 
 int s_selectedFormatIdx = 0;
 int s_selectedQualityIdx = 0;
@@ -92,12 +118,9 @@ HBRUSH s_brushMenu = nullptr;
 Gdiplus::Image* s_previewImg = nullptr;
 IStream* s_previewStream = nullptr;
 
-const wchar_t* kDefaultPlatform = TR(L"SOURCE: -", L"ИСТОЧНИК: -");
-const wchar_t* kDefaultTitle = TR(L"Paste a link and click Fetch Info", L"Вставь ссылку и нажми Получить инфо");
-
-std::wstring s_metaPlatform = kDefaultPlatform;
-std::wstring s_metaTitle = kDefaultTitle;
-std::wstring s_metaAuthor = TR(L"Author: -", L"Автор: -");
+std::wstring s_metaPlatform = AppText::DefaultSource;
+std::wstring s_metaTitle = AppText::DefaultTitle;
+std::wstring s_metaAuthor = std::wstring(AppText::AuthorPrefix) + L"-";
 std::wstring s_metaDuration = L"-";
 
 std::wstring s_lastFetchedTitle;
@@ -109,10 +132,6 @@ std::vector<std::wstring> s_videoFormats;
 std::vector<std::wstring> s_audioFormats;
 std::vector<QualityOption> s_videoQualities;
 std::vector<QualityOption> s_audioQualities;
-
-const wchar_t* kUrlAuthorGitHub = L"https://github.com/NIKhamster";
-const wchar_t* kUrlYtDlp = L"https://github.com/yt-dlp/yt-dlp/releases/latest";
-const wchar_t* kUrlFfmpeg = L"https://www.gyan.dev/ffmpeg/builds/";
 
 struct RightLayoutMetrics {
     int rightX = 0;
@@ -127,15 +146,36 @@ struct RightLayoutMetrics {
     int b3H = 0;
 };
 
+void maybe_show_track_picker_and_apply(MetaResult* res);
+void sync_options_enabled_state();
+
+void reset_caret_blink(HWND hwnd) {
+    s_caretVisible = true;
+    if (hwnd && IsWindow(hwnd)) {
+        SetTimer(hwnd, IDT_CARET_BLINK, 530, nullptr);
+    }
+}
+
+void focus_url_box(HWND hwnd) {
+    s_boxUrl.focused = true;
+    s_boxDir.focused = false;
+    s_boxUrl.caretPos = std::min(s_boxUrl.caretPos, s_boxUrl.text.size());
+    s_boxUrl.selAnchor = s_boxUrl.caretPos;
+    reset_caret_blink(hwnd);
+    if (hwnd && IsWindow(hwnd)) {
+        SetFocus(hwnd);
+    }
+}
+
 RightLayoutMetrics calc_right_layout(HWND hwnd) {
     RightLayoutMetrics m{};
     RECT rc{};
     GetClientRect(hwnd, &rc);
     int cw = rc.right - rc.left;
     int ch = rc.bottom - rc.top;
-    int pad = s(12);
-    int colGap = s(12);
-    int secGap = s(10);
+    int pad = s(UiMetrics::OuterPad);
+    int colGap = s(UiMetrics::ColGap);
+    int secGap = s(UiMetrics::SecGap);
 
     int leftW = MulDiv(cw - pad * 2 - colGap, 50, 100);
     m.rightX = pad + leftW + colGap;
@@ -145,12 +185,325 @@ RightLayoutMetrics calc_right_layout(HWND hwnd) {
 
     int panelBottom = ch - pad;
     m.b1Top = pad;
-    m.b1H = s(172);
+    m.b1H = s(UiMetrics::Block1H);
     m.b2Top = m.b1Top + m.b1H + secGap;
-    m.b2H = s(106);
+    m.b2H = s(UiMetrics::Block2H);
     m.b3Top = m.b2Top + m.b2H + secGap;
-    m.b3H = std::max(s(96), panelBottom - m.b3Top);
+    m.b3H = std::max(s(UiMetrics::Block3MinH), panelBottom - m.b3Top);
     return m;
+}
+
+Gdiplus::RectF child_window_rect_f(HWND parent, HWND child) {
+    RECT wr{};
+    if (!parent || !child || !IsWindow(parent) || !IsWindow(child) || !GetWindowRect(child, &wr)) {
+        return Gdiplus::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    POINT tl{wr.left, wr.top};
+    POINT br{wr.right, wr.bottom};
+    ScreenToClient(parent, &tl);
+    ScreenToClient(parent, &br);
+    return Gdiplus::RectF(
+        static_cast<float>(tl.x),
+        static_cast<float>(tl.y),
+        static_cast<float>(br.x - tl.x),
+        static_cast<float>(br.y - tl.y)
+    );
+}
+
+float measure_text_width(Gdiplus::Graphics& g, const Gdiplus::Font& font, const std::wstring& sub) {
+    if (sub.empty()) return 0.0f;
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    fmt.SetAlignment(Gdiplus::StringAlignmentNear);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetTrimming(Gdiplus::StringTrimmingNone);
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::RectF box(0.0f, 0.0f, 100000.0f, 100.0f);
+    Gdiplus::RectF meas{};
+    if (g.MeasureString(sub.c_str(), static_cast<INT>(sub.size()), &font, box, &fmt, &meas) == Gdiplus::Ok) {
+        return meas.Width;
+    }
+    return 0.0f;
+}
+
+size_t hit_test_textbox_index(Gdiplus::Graphics& g, const Gdiplus::Font& font,
+                              const Gdiplus::RectF& box, const GdiTextBox& tb, float clientX) {
+    float padX = sf(8.0f);
+    float targetRelX = (clientX - (box.X + padX)) + tb.scrollX;
+    if (targetRelX <= 0.0f || tb.text.empty()) return 0;
+
+    float prevW = 0.0f;
+    for (size_t i = 1; i <= tb.text.size(); ++i) {
+        float w = measure_text_width(g, font, tb.text.substr(0, i));
+        float mid = (prevW + w) * 0.5f;
+        if (targetRelX <= mid) return i - 1;
+        prevW = w;
+    }
+    return tb.text.size();
+}
+
+void ensure_caret_visible(Gdiplus::Graphics& g, const Gdiplus::Font& font,
+                          const Gdiplus::RectF& box, GdiTextBox& tb) {
+    float padX = sf(8.0f);
+    float innerW = std::max(8.0f, box.Width - padX * 2.0f);
+    float caretRelX = measure_text_width(g, font, tb.text.substr(0, std::min(tb.caretPos, tb.text.size())));
+
+    if (caretRelX - tb.scrollX > innerW - sf(2.0f)) {
+        tb.scrollX = caretRelX - (innerW - sf(2.0f));
+    } else if (caretRelX - tb.scrollX < 0.0f) {
+        tb.scrollX = caretRelX;
+    }
+    float totalW = measure_text_width(g, font, tb.text);
+    float maxScroll = std::max(0.0f, totalW - innerW);
+    tb.scrollX = std::clamp(tb.scrollX, 0.0f, maxScroll);
+}
+
+BYTE lerp_byte(BYTE a, BYTE b, float t) {
+    float v = static_cast<float>(a) + (static_cast<float>(b) - static_cast<float>(a)) * t;
+    return static_cast<BYTE>(std::clamp(std::lround(v), 0L, 255L));
+}
+
+Gdiplus::Color lerp_color(const Gdiplus::Color& a, const Gdiplus::Color& b, float t) {
+    float ct = std::clamp(t, 0.0f, 1.0f);
+    return Gdiplus::Color(
+        lerp_byte(a.GetA(), b.GetA(), ct),
+        lerp_byte(a.GetR(), b.GetR(), ct),
+        lerp_byte(a.GetG(), b.GetG(), ct),
+        lerp_byte(a.GetB(), b.GetB(), ct)
+    );
+}
+
+void invalidate_url_error_area() {
+    if (!g_hwnd || !IsWindow(g_hwnd)) return;
+    RECT zone{
+        s_boxUrl.rect.left - s(4),
+        s_boxUrl.rect.top - s(4),
+        s_boxUrl.rect.right + s(4),
+        s_boxUrl.rect.bottom + s(18)
+    };
+    InvalidateRect(g_hwnd, &zone, FALSE);
+}
+
+void clear_url_inline_error() {
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        KillTimer(g_hwnd, IDT_URL_ERROR_FADE);
+    }
+    s_urlErrorText.clear();
+    s_urlErrorAlpha = 0.0f;
+    s_urlErrorHoldTicks = 0;
+    invalidate_url_error_area();
+}
+
+void show_empty_url_error() {
+    s_urlErrorText = AppText::EmptyUrlError;
+    s_urlErrorAlpha = 1.0f;
+    s_urlErrorHoldTicks = 50;
+    focus_url_box(g_hwnd);
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        SetTimer(g_hwnd, IDT_URL_ERROR_FADE, 30, nullptr);
+    }
+    invalidate_url_error_area();
+}
+
+void show_invalid_url_error(const wchar_t* msg) {
+    clear_url_inline_error();
+    s_metaLoaded = false;
+    s_loadedUrl.clear();
+    s_metaPlatform = L"-";
+    s_metaTitle = AppText::FetchFailedTitle;
+    s_metaAuthor = msg ? msg : AppText::InvalidUrlError;
+    s_metaDuration = L"-";
+    focus_url_box(g_hwnd);
+    sync_options_enabled_state();
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+}
+
+void on_url_text_changed() {
+    std::wstring curUrl = trim_w(s_boxUrl.text);
+    if (!curUrl.empty() && s_urlErrorAlpha > 0.0f) {
+        clear_url_inline_error();
+    }
+    if (curUrl != s_loadedUrl) {
+        s_metaLoaded = false;
+        s_lastFetchedTitle.clear();
+        s_selectedLangCode.clear();
+        s_selectedLangs.clear();
+        s_trackVariants.clear();
+        sync_options_enabled_state();
+    }
+}
+
+void insert_text_into_box(HWND hwnd, GdiTextBox& tb, const std::wstring& ins) {
+    size_t a = std::min(tb.caretPos, tb.selAnchor);
+    size_t b = std::max(tb.caretPos, tb.selAnchor);
+    tb.text.erase(a, b - a);
+    tb.text.insert(a, ins);
+    tb.caretPos = a + ins.size();
+    tb.selAnchor = tb.caretPos;
+    reset_caret_blink(hwnd);
+    if (tb.isUrl) on_url_text_changed();
+    if (hwnd && IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void copy_selection_to_clipboard(HWND hwnd, const GdiTextBox& tb) {
+    size_t a = std::min(tb.caretPos, tb.selAnchor);
+    size_t b = std::max(tb.caretPos, tb.selAnchor);
+    if (b <= a || !OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    std::wstring sub = tb.text.substr(a, b - a);
+    size_t bytes = (sub.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hMem) {
+        void* p = GlobalLock(hMem);
+        if (p) {
+            memcpy(p, sub.c_str(), bytes);
+            GlobalUnlock(hMem);
+            SetClipboardData(CF_UNICODETEXT, hMem);
+        } else {
+            GlobalFree(hMem);
+        }
+    }
+    CloseClipboard();
+}
+
+void paste_from_clipboard(HWND hwnd, GdiTextBox& tb) {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(hwnd)) return;
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (hData) {
+        const wchar_t* pTxt = static_cast<const wchar_t*>(GlobalLock(hData));
+        if (pTxt) {
+            std::wstring pasted(pTxt);
+            pasted.erase(std::remove(pasted.begin(), pasted.end(), L'\r'), pasted.end());
+            pasted.erase(std::remove(pasted.begin(), pasted.end(), L'\n'), pasted.end());
+            insert_text_into_box(hwnd, tb, pasted);
+            GlobalUnlock(hData);
+        }
+    }
+    CloseClipboard();
+}
+
+void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
+    float x = static_cast<float>(tb.rect.left);
+    float y = static_cast<float>(tb.rect.top);
+    float w = static_cast<float>(tb.rect.right - tb.rect.left);
+    float h = static_cast<float>(tb.rect.bottom - tb.rect.top);
+    if (w <= 2.0f || h <= 2.0f) return;
+
+    Gdiplus::RectF box(x, y, w, h);
+    bool showUrlErr = (tb.isUrl && s_urlErrorAlpha > 0.005f);
+    Gdiplus::Color bCol = showUrlErr
+        ? lerp_color(UiColor::Border(), UiColor::ErrorRed(), s_urlErrorAlpha)
+        : (tb.focused ? UiColor::Accent() : UiColor::Border());
+    draw_flat_box(g, box, UiColor::SlotBg(), bCol, true);
+
+    Gdiplus::FontFamily ff(L"Segoe UI");
+    Gdiplus::Font fTxt(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+
+    ensure_caret_visible(g, fTxt, box, tb);
+
+    float padX = sf(8.0f);
+    Gdiplus::RectF clipR(x + sf(2.0f), y + sf(1.0f), std::max(4.0f, w - sf(4.0f)), std::max(4.0f, h - sf(2.0f)));
+    g.SetClip(clipR);
+
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    fmt.SetAlignment(Gdiplus::StringAlignmentNear);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetTrimming(Gdiplus::StringTrimmingNone);
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+
+    if (tb.text.empty()) {
+        if (!tb.placeholder.empty()) {
+            Gdiplus::SolidBrush brPh(UiColor::TextDim());
+            g.DrawString(tb.placeholder.c_str(), static_cast<INT>(tb.placeholder.size()), &fTxt,
+                         Gdiplus::RectF(x + padX, y, std::max(4.0f, w - padX * 2.0f), h),
+                         &fmt, &brPh);
+        }
+    } else {
+        size_t a = std::min(tb.caretPos, tb.selAnchor);
+        size_t b = std::max(tb.caretPos, tb.selAnchor);
+        float textW = measure_text_width(g, fTxt, tb.text);
+
+        if (b > a) {
+            float x0 = (x + padX - tb.scrollX) + measure_text_width(g, fTxt, tb.text.substr(0, a));
+            float x1 = (x + padX - tb.scrollX) + measure_text_width(g, fTxt, tb.text.substr(0, b));
+            float selH = sf(16.0f);
+            float selY = y + (h - selH) * 0.5f;
+            Gdiplus::SolidBrush brSel(UiColor::Accent());
+            g.FillRectangle(&brSel, x0, selY, std::max(1.0f, x1 - x0), selH);
+        }
+
+        Gdiplus::SolidBrush brTxt(UiColor::TextMain());
+        g.DrawString(tb.text.c_str(), static_cast<INT>(tb.text.size()), &fTxt,
+                     Gdiplus::RectF(x + padX - tb.scrollX, y, std::max(20.0f, textW + sf(12.0f)), h),
+                     &fmt, &brTxt);
+
+        if (b > a) {
+            std::wstring selStr = tb.text.substr(a, b - a);
+            float x0 = (x + padX - tb.scrollX) + measure_text_width(g, fTxt, tb.text.substr(0, a));
+            float selW = std::max(1.0f, measure_text_width(g, fTxt, selStr));
+            Gdiplus::SolidBrush brSelTxt(UiColor::DarkInk());
+            g.DrawString(selStr.c_str(), static_cast<INT>(selStr.size()), &fTxt,
+                         Gdiplus::RectF(x0, y, selW + sf(8.0f), h),
+                         &fmt, &brSelTxt);
+        }
+    }
+
+    if (tb.focused && tb.caretPos == tb.selAnchor && s_caretVisible) {
+        float caretOff = measure_text_width(g, fTxt, tb.text.substr(0, std::min(tb.caretPos, tb.text.size())));
+        float cx = (x + padX - tb.scrollX) + caretOff;
+        float ch = sf(14.0f);
+        float cy = y + (h - ch) * 0.5f;
+        Gdiplus::SolidBrush brCaret(UiColor::TextMain());
+        g.FillRectangle(&brCaret, cx, cy, sf(1.5f), ch);
+    }
+
+    g.ResetClip();
+    (void)hwnd;
+}
+
+void draw_preview_smooth(Gdiplus::Graphics& g, Gdiplus::Image* img, const Gdiplus::RectF& slot, float alpha) {
+    if (!img || img->GetLastStatus() != Gdiplus::Ok) return;
+    UINT iw = img->GetWidth();
+    UINT ih = img->GetHeight();
+    if (iw == 0 || ih == 0 || slot.Width <= 1.0f || slot.Height <= 1.0f) return;
+
+    float scale = std::min(slot.Width / static_cast<float>(iw), slot.Height / static_cast<float>(ih));
+    float dw = static_cast<float>(iw) * scale;
+    float dh = static_cast<float>(ih) * scale;
+    float dx = slot.X + (slot.Width - dw) * 0.5f;
+    float dy = slot.Y + (slot.Height - dh) * 0.5f;
+
+    float clampedA = std::clamp(alpha, 0.0f, 1.0f);
+    Gdiplus::ColorMatrix cm = {
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, clampedA, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f, 1.0f
+    };
+
+    Gdiplus::ImageAttributes ia;
+    ia.SetColorMatrix(&cm, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
+
+    auto prevInterp = g.GetInterpolationMode();
+    auto prevPixel = g.GetPixelOffsetMode();
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+    Gdiplus::RectF dst(dx, dy, dw, dh);
+    g.DrawImage(img, dst, 0.0f, 0.0f, static_cast<float>(iw), static_cast<float>(ih),
+                Gdiplus::UnitPixel, &ia);
+
+    if (clampedA < 0.99f) {
+        BYTE dimA = static_cast<BYTE>(std::clamp(std::lround((1.0f - clampedA) * 125.0f), 0L, 255L));
+        Gdiplus::SolidBrush dimBrush(Gdiplus::Color(dimA, 41, 41, 41));
+        g.FillRectangle(&dimBrush, dst);
+    }
+
+    g.SetInterpolationMode(prevInterp);
+    g.SetPixelOffsetMode(prevPixel);
 }
 
 std::wstring strip_emoji_for_gdi(const std::wstring& raw) {
@@ -165,7 +518,7 @@ std::wstring strip_emoji_for_gdi(const std::wstring& raw) {
             tmp.push_back(L' ');
             continue;
         }
-        if ((c >= 0xDC00 && c <= 0xDFFF) || c == 0xFE0E || c == 0xFE0F || c == 0x200D) {
+        if ((c >= 0xDC00 && c <= 0xDFFF) || c == 0xFE0E || c == 0xFE0F || c == 0x200D || c == 0xFFFD) {
             tmp.push_back(L' ');
             continue;
         }
@@ -210,59 +563,42 @@ std::wstring flatten_single_line(const std::wstring& raw) {
     return out;
 }
 
-BYTE lerp_byte(BYTE a, BYTE b, float t) {
-    float v = static_cast<float>(a) + (static_cast<float>(b) - static_cast<float>(a)) * t;
-    return static_cast<BYTE>(std::clamp(std::lround(v), 0L, 255L));
-}
-
-Gdiplus::Color lerp_color(const Gdiplus::Color& a, const Gdiplus::Color& b, float t) {
-    float ct = std::clamp(t, 0.0f, 1.0f);
-    return Gdiplus::Color(
-        lerp_byte(a.GetA(), b.GetA(), ct),
-        lerp_byte(a.GetR(), b.GetR(), ct),
-        lerp_byte(a.GetG(), b.GetG(), ct),
-        lerp_byte(a.GetB(), b.GetB(), ct)
-    );
-}
-
-void invalidate_url_error_area() {
-    if (!g_hwnd || !IsWindow(g_hwnd) || !s_editUrl || !IsWindow(s_editUrl)) return;
-    RECT er{};
-    if (!GetWindowRect(s_editUrl, &er)) return;
-    POINT tl{er.left, er.top};
-    POINT br{er.right, er.bottom};
-    ScreenToClient(g_hwnd, &tl);
-    ScreenToClient(g_hwnd, &br);
-    RECT zone{
-        tl.x - s(4),
-        tl.y - s(4),
-        br.x + s(4),
-        br.y + s(20)
+void invalidate_thumb_spinner_zone(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RightLayoutMetrics m = calc_right_layout(hwnd);
+    RECT thumbZone{
+        m.innerX - s(2),
+        m.b1Top + s(58),
+        m.innerX + s(126),
+        m.b1Top + s(156)
     };
-    InvalidateRect(g_hwnd, &zone, FALSE);
+    InvalidateRect(hwnd, &thumbZone, FALSE);
 }
 
-void clear_url_inline_error() {
-    if (g_hwnd && IsWindow(g_hwnd)) {
-        KillTimer(g_hwnd, IDT_URL_ERROR_FADE);
+void start_fetch_pulse() {
+    s_smoothFetchPct = 0.0f;
+    s_previewFadeAlpha = 0.0f;
+    s_finishingFetchAnim = false;
+    if (s_pendingMetaResult) {
+        delete s_pendingMetaResult;
+        s_pendingMetaResult = nullptr;
     }
-    s_urlErrorText.clear();
-    s_urlErrorAlpha = 0.0f;
-    s_urlErrorHoldTicks = 0;
-    invalidate_url_error_area();
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        SetTimer(g_hwnd, IDT_FETCH_PULSE, 16, nullptr);
+    }
 }
 
-void show_url_inline_error(const wchar_t* msg) {
-    s_urlErrorText = msg ? msg : L"";
-    s_urlErrorAlpha = 1.0f;
-    s_urlErrorHoldTicks = 35;
+void stop_fetch_pulse() {
     if (g_hwnd && IsWindow(g_hwnd)) {
-        SetTimer(g_hwnd, IDT_URL_ERROR_FADE, 30, nullptr);
+        KillTimer(g_hwnd, IDT_FETCH_PULSE);
     }
-    if (s_editUrl && IsWindow(s_editUrl)) {
-        SetFocus(s_editUrl);
+    s_smoothFetchPct = 0.0f;
+    s_finishingFetchAnim = false;
+    g_fetchMetaProgress.store(0);
+    if (s_pendingMetaResult) {
+        delete s_pendingMetaResult;
+        s_pendingMetaResult = nullptr;
     }
-    invalidate_url_error_area();
 }
 
 bool is_multi_track_locked_to_mkv() {
@@ -281,28 +617,31 @@ int find_mkv_format_index() {
 std::wstring build_selected_tracks_tooltip() {
     if (s_selectedLangs.empty()) {
         if (!s_selectedLangCode.empty()) {
-            return TR(L"Selected track: ", L"Выбранная дорожка: ") + s_selectedLangCode;
+            return std::wstring(AppText::SelectedTrackTipPrefix) + s_selectedLangCode;
         }
-        return TR(L"Selected tracks: Default / Auto", L"Выбранные дорожки: По умолчанию / Авто");
+        return AppText::SelectedDefaultAuto;
+    }
+    if (s_selectedLangs.size() == 1) {
+        return std::wstring(AppText::SelectedTrackTipPrefix) + s_selectedLangs.front();
     }
     std::wstring joined;
     for (size_t i = 0; i < s_selectedLangs.size(); ++i) {
         if (i > 0) joined += L", ";
         joined += s_selectedLangs[i];
     }
-    return TR(L"Selected tracks: ", L"Выбранные дорожки: ") + joined;
+    return std::wstring(AppText::SelectedTracksTipPrefix) + joined;
 }
 
 void register_tracks_tooltip_zone(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd) || !s_btnTracks || !IsWindow(s_btnTracks)) return;
     if (!s_metaLoaded || s_trackVariants.size() <= 1 || !IsWindowVisible(s_btnTracks)) return;
-    RECT wr{};
-    if (!GetWindowRect(s_btnTracks, &wr)) return;
-    POINT tl{wr.left, wr.top};
-    POINT br{wr.right, wr.bottom};
-    ScreenToClient(hwnd, &tl);
-    ScreenToClient(hwnd, &br);
-    RECT rcClient{tl.x, tl.y, br.x, br.y};
+    Gdiplus::RectF tf = child_window_rect_f(hwnd, s_btnTracks);
+    RECT rcClient{
+        static_cast<LONG>(tf.X),
+        static_cast<LONG>(tf.Y),
+        static_cast<LONG>(tf.GetRight()),
+        static_cast<LONG>(tf.GetBottom())
+    };
     s_tips.register_zone(ID_BTN_TRACKS, rcClient, build_selected_tracks_tooltip(), true);
 }
 
@@ -333,15 +672,6 @@ void center_window(HWND hwnd, HWND owner) {
     int x = area.left + ((area.right - area.left) - ww) / 2;
     int y = area.top + ((area.bottom - area.top) - wh) / 2;
     SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-std::wstring get_window_wstr(HWND h) {
-    int len = GetWindowTextLengthW(h);
-    if (len <= 0) return L"";
-    std::wstring buf(len + 1, L'\0');
-    GetWindowTextW(h, buf.data(), len + 1);
-    buf.resize(len);
-    return buf;
 }
 
 bool is_text_clipped(Gdiplus::Graphics& g, const std::wstring& text,
@@ -379,6 +709,7 @@ void clear_preview_image() {
         s_previewStream->Release();
         s_previewStream = nullptr;
     }
+    s_previewFadeAlpha = 0.0f;
 }
 
 void update_selector_labels() {
@@ -400,20 +731,14 @@ void update_selector_labels() {
     const auto& list = s_isAudioMode ? s_audioQualities : s_videoQualities;
     if (list.empty()) {
         s_selectedQualityIdx = 0;
-        SetWindowTextW(s_btnQuality, s_isAudioMode
-            ? TR(L"Best Quality", L"Лучшее качество")
-            : TR(L"Best with Audio", L"Лучшее со звуком"));
+        SetWindowTextW(s_btnQuality, s_isAudioMode ? AppText::BestAudioQuality : AppText::BestVideoQuality);
     } else {
         s_selectedQualityIdx = std::clamp(s_selectedQualityIdx, 0, static_cast<int>(list.size()) - 1);
         SetWindowTextW(s_btnQuality, list[s_selectedQualityIdx].label.c_str());
     }
 
     if (s_btnTracks) {
-        if (s_selectedLangs.size() > 1) {
-            SetWindowTextW(s_btnTracks, TR(L"Tracks", L"Дорожки"));
-        } else {
-            SetWindowTextW(s_btnTracks, TR(L"Track", L"Трек"));
-        }
+        SetWindowTextW(s_btnTracks, s_selectedLangs.size() > 1 ? AppText::TracksMultiBtn : AppText::TrackSingleBtn);
         InvalidateRect(s_btnTracks, nullptr, FALSE);
     }
 
@@ -431,9 +756,9 @@ void layout_mode_row(HWND hwnd, BOOL showTracks) {
     int optTop = m.b2Top + s(11);
     int rowH = s(24);
     int gap = s(10);
+    int tracksW = s(UiMetrics::TracksBtnW);
 
     if (showTracks) {
-        int tracksW = s(92);
         int radAvail = std::max(s(120), m.innerW - tracksW - gap);
         int halfRad = (radAvail - gap) / 2;
         SetWindowPos(s_radioAudio, nullptr, m.innerX, optTop, halfRad, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -441,16 +766,18 @@ void layout_mode_row(HWND hwnd, BOOL showTracks) {
         SetWindowPos(s_btnTracks, nullptr, m.innerX + m.innerW - tracksW, optTop, tracksW, rowH,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
-        int halfRad = (m.innerW - gap) / 2;
-        SetWindowPos(s_radioAudio, nullptr, m.innerX, optTop, halfRad, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(s_radioVideo, nullptr, m.innerX + halfRad + gap, optTop, halfRad, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(s_btnTracks, nullptr, m.innerX + m.innerW - s(92), optTop, s(92), rowH,
+        int halfW = (m.innerW - gap) / 2;
+        int rightColX = m.innerX + halfW + gap;
+        int rightColW = std::max(s(60), (m.innerX + m.innerW) - rightColX);
+        SetWindowPos(s_radioAudio, nullptr, m.innerX, optTop, halfW, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(s_radioVideo, nullptr, rightColX, optTop, rightColW, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(s_btnTracks, nullptr, m.innerX + m.innerW - tracksW, optTop, tracksW, rowH,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
     }
 }
 
 void sync_options_enabled_state() {
-    BOOL allowOptions = (s_metaLoaded && !g_fetchingMeta.load()) ? TRUE : FALSE;
+    BOOL allowOptions = (s_metaLoaded && !g_fetchingMeta.load() && !s_finishingFetchAnim) ? TRUE : FALSE;
     BOOL allowFormat = (allowOptions && !is_multi_track_locked_to_mkv()) ? TRUE : FALSE;
     BOOL showTracks = (allowOptions && s_trackVariants.size() > 1) ? TRUE : FALSE;
 
@@ -460,6 +787,11 @@ void sync_options_enabled_state() {
     EnableWindow(s_btnQuality, allowOptions);
     EnableWindow(s_btnAdd, allowOptions);
     EnableWindow(s_btnTracks, showTracks);
+
+    if (s_btnFetch && IsWindow(s_btnFetch)) {
+        EnableWindow(s_btnFetch, (!g_fetchingMeta.load() && !s_finishingFetchAnim) ? TRUE : FALSE);
+        InvalidateRect(s_btnFetch, nullptr, FALSE);
+    }
 
     layout_mode_row(g_hwnd, showTracks);
 
@@ -476,20 +808,16 @@ void populate_mode_options(bool isAudio) {
     s_selectedFormatIdx = 0;
     s_selectedQualityIdx = 0;
 
-    if (isAudio) {
-        SetWindowTextW(s_lblFormat, TR(L"Audio Format", L"Формат звука"));
-        SetWindowTextW(s_lblQuality, TR(L"Audio Quality", L"Качество звука"));
-    } else {
-        SetWindowTextW(s_lblFormat, TR(L"Video Format", L"Формат видео"));
-        SetWindowTextW(s_lblQuality, TR(L"Resolution", L"Разрешение"));
-    }
-
     update_selector_labels();
     sync_options_enabled_state();
 }
 
 void reset_right_panel_to_start() {
-    SetWindowTextW(s_editUrl, L"");
+    stop_fetch_pulse();
+    s_boxUrl.text.clear();
+    s_boxUrl.caretPos = 0;
+    s_boxUrl.selAnchor = 0;
+    s_boxUrl.scrollX = 0.0f;
     clear_url_inline_error();
     clear_preview_image();
     s_lastFetchedThumb.clear();
@@ -505,9 +833,9 @@ void reset_right_panel_to_start() {
     s_trackVariants.clear();
     s_metaLoaded = false;
     s_loadedUrl.clear();
-    s_metaPlatform = kDefaultPlatform;
-    s_metaTitle = kDefaultTitle;
-    s_metaAuthor = TR(L"Author: -", L"Автор: -");
+    s_metaPlatform = AppText::DefaultSource;
+    s_metaTitle = AppText::DefaultTitle;
+    s_metaAuthor = std::wstring(AppText::AuthorPrefix) + L"-";
     s_metaDuration = L"-";
     populate_mode_options(false);
     sync_options_enabled_state();
@@ -546,10 +874,53 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                     auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
                     auto* d = reinterpret_cast<TrackPickerState*>(cs->lpCreateParams);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(d));
+                    if (d) d->pickerTips.init(hwnd);
                     if (g_appIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_appIcon));
                     if (g_appIconSm) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_appIconSm));
                     center_window(hwnd, cs->hwndParent);
                     return 0;
+                }
+                case WM_MOVE: {
+                    if (st) st->pickerTips.hide();
+                    break;
+                }
+                case WM_MOUSEMOVE: {
+                    if (st) {
+                        TRACKMOUSEEVENT tme{};
+                        tme.cbSize = sizeof(tme);
+                        tme.dwFlags = TME_LEAVE;
+                        tme.hwndTrack = hwnd;
+                        TrackMouseEvent(&tme);
+
+                        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+                        POINT scrPt = pt;
+                        ClientToScreen(hwnd, &scrPt);
+                        st->pickerTips.update_hover(scrPt);
+
+                        if (st->draggingSlider && st->hasSlider && st->maxOffset > 0.0f) {
+                            int my = static_cast<short>(HIWORD(lParam));
+                            float top = static_cast<float>(st->trackRect.top);
+                            float bot = static_cast<float>(st->trackRect.bottom);
+                            float thumbH = std::max(16.0f, static_cast<float>(st->thumbRect.bottom - st->thumbRect.top));
+                            float travel = std::max(1.0f, (bot - top) - thumbH);
+                            float targetThumbTop = static_cast<float>(my) - st->dragGrabOffsetY;
+                            float ratio = std::clamp((targetThumbTop - top) / travel, 0.0f, 1.0f);
+                            float nextOff = std::clamp(ratio * st->maxOffset, 0.0f, st->maxOffset);
+                            if (std::fabs(nextOff - st->scrollOffset) > 0.001f) {
+                                st->scrollOffset = nextOff;
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                            }
+                            return 0;
+                        }
+                    }
+                    break;
+                }
+                case WM_MOUSELEAVE: {
+                    if (st) {
+                        st->pickerTips.reset_tracking();
+                        st->pickerTips.hide();
+                    }
+                    break;
                 }
                 case WM_MOUSEWHEEL: {
                     if (st && st->maxOffset > 0.0f) {
@@ -566,7 +937,8 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                 }
                 case WM_LBUTTONDOWN: {
                     if (!st) break;
-                    POINT pt{LOWORD(lParam), HIWORD(lParam)};
+                    st->pickerTips.hide();
+                    POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
                     if (PtInRect(&st->okBtnRect, pt)) {
                         st->confirmed = true;
                         DestroyWindow(hwnd);
@@ -609,24 +981,6 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                     }
                     break;
                 }
-                case WM_MOUSEMOVE: {
-                    if (st && st->draggingSlider && st->hasSlider && st->maxOffset > 0.0f) {
-                        int my = static_cast<short>(HIWORD(lParam));
-                        float top = static_cast<float>(st->trackRect.top);
-                        float bot = static_cast<float>(st->trackRect.bottom);
-                        float thumbH = std::max(16.0f, static_cast<float>(st->thumbRect.bottom - st->thumbRect.top));
-                        float travel = std::max(1.0f, (bot - top) - thumbH);
-                        float targetThumbTop = static_cast<float>(my) - st->dragGrabOffsetY;
-                        float ratio = std::clamp((targetThumbTop - top) / travel, 0.0f, 1.0f);
-                        float nextOff = std::clamp(ratio * st->maxOffset, 0.0f, st->maxOffset);
-                        if (std::fabs(nextOff - st->scrollOffset) > 0.001f) {
-                            st->scrollOffset = nextOff;
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                        }
-                        return 0;
-                    }
-                    break;
-                }
                 case WM_LBUTTONUP: {
                     if (st && st->draggingSlider) {
                         st->draggingSlider = false;
@@ -656,7 +1010,7 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
 
                     float pad = sf(12.0f);
                     Gdiplus::RectF panelR(pad, pad, static_cast<float>(w) - pad * 2.0f, static_cast<float>(h) - pad * 2.0f);
-                    draw_flat_box(g, panelR, UiColor::Panel(), UiColor::Border());
+                    draw_flat_box(g, panelR, UiColor::Panel(), UiColor::Border(), true);
 
                     Gdiplus::FontFamily ff(L"Segoe UI");
                     Gdiplus::Font fHdr(&ff, 9.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
@@ -676,24 +1030,33 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                     float iw = panelR.Width - sf(24.0f);
                     float y = panelR.Y + sf(10.0f);
 
-                    g.DrawString(TR(L"Choose Audio Tracks (Multi = MKV)", L"Выбери дорожки (2+ = MKV)"),
+                    g.DrawString(AppText::TrackPickerHeader,
                                  -1, &fHdr, Gdiplus::RectF(ix, y, iw, sf(20.0f)), &singleLine, &brAccent);
                     y += sf(22.0f);
 
                     if (st) {
+                        st->pickerTips.reset_zones();
                         std::wstring uiTitle = flatten_single_line(st->title);
-                        g.DrawString(uiTitle.c_str(), -1, &fItemBold,
-                                     Gdiplus::RectF(ix, y, iw, sf(20.0f)), &singleLine, &brText);
+                        Gdiplus::RectF tBox(ix, y, iw, sf(20.0f));
+                        st->titleClipped = is_text_clipped(g, uiTitle, fItemBold, tBox, singleLine);
+                        g.DrawString(uiTitle.c_str(), -1, &fItemBold, tBox, &singleLine, &brText);
+                        POINT tTl{static_cast<LONG>(tBox.X), static_cast<LONG>(tBox.Y)};
+                        POINT tBr{static_cast<LONG>(tBox.GetRight()), static_cast<LONG>(tBox.GetBottom())};
+                        ClientToScreen(hwnd, &tTl);
+                        ClientToScreen(hwnd, &tBr);
+                        st->titleRect = RECT{tTl.x, tTl.y, tBr.x, tBr.y};
+                        std::wstring tipStr = st->fullTitle.empty() ? uiTitle : flatten_single_line(st->fullTitle);
+                        st->pickerTips.register_zone(9001, st->titleRect, tipStr, true);
                         y += sf(20.0f);
 
                         std::wstring infoLine;
-                        if (st->checkedCodes.size() > 1) {
-                            infoLine = TR(L"Selected: ", L"Выбрано: ") + std::to_wstring(st->checkedCodes.size()) +
-                                       TR(L" tracks -> MKV only", L" дор -> только MKV");
+                        if (st->checkedCodes.size() >= 2) {
+                            infoLine = std::wstring(AppText::SelectedPrefix) + std::to_wstring(st->checkedCodes.size()) +
+                                       AppText::MultiMkvSuffix;
                         } else if (st->checkedCodes.size() == 1) {
-                            infoLine = TR(L"Selected: ", L"Выбрано: ") + *st->checkedCodes.begin();
+                            infoLine = std::wstring(AppText::SelectedPrefix) + *st->checkedCodes.begin();
                         } else {
-                            infoLine = TR(L"Selected: Default / Auto", L"Выбрано: По умолчанию / Авто");
+                            infoLine = AppText::SelectedDefaultAuto;
                         }
                         g.DrawString(infoLine.c_str(), -1, &fMeta,
                                      Gdiplus::RectF(ix, y, iw, sf(18.0f)), &singleLine, &brAccent);
@@ -736,19 +1099,19 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                             Gdiplus::RectF rRow(ix, ry, rowsW, rowH);
                             draw_flat_box(g, rRow,
                                           isChecked ? UiColor::Card() : UiColor::SlotBg(),
-                                          isChecked ? UiColor::Accent() : (isFocused ? UiColor::AccentLight() : UiColor::Border()));
+                                          isChecked ? UiColor::Accent() : UiColor::Border(), true);
 
-                            float boxSize = sf(13.0f);
+                            float boxSize = sf(14.0f);
                             float boxX = rRow.X + sf(8.0f);
                             float boxY = rRow.Y + (rRow.Height - boxSize) * 0.5f;
                             Gdiplus::RectF chkR(boxX, boxY, boxSize, boxSize);
 
                             Gdiplus::Color chkBorder = isChecked ? UiColor::Accent() : UiColor::Border();
                             Gdiplus::Color chkFill = isChecked ? UiColor::Accent() : UiColor::SlotBg();
-                            draw_flat_box(g, chkR, chkFill, chkBorder);
+                            draw_round_rect(g, chkR, sf(2.0f), chkFill, chkBorder, sf(1.1f), true);
 
                             if (isChecked) {
-                                Gdiplus::Pen tickPen(Gdiplus::Color(255, 12, 14, 16), sf(1.8f));
+                                Gdiplus::Pen tickPen(UiColor::DarkInk(), sf(1.9f));
                                 tickPen.SetStartCap(Gdiplus::LineCapRound);
                                 tickPen.SetEndCap(Gdiplus::LineCapRound);
                                 g.DrawLine(&tickPen,
@@ -761,10 +1124,18 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
 
                             std::wstring uiLbl = flatten_single_line(st->variants[idx].label);
                             float textX = chkR.GetRight() + sf(8.0f);
+                            Gdiplus::RectF lblBox(textX, rRow.Y, std::max(sf(10.0f), rRow.GetRight() - textX - sf(8.0f)), rRow.Height);
+                            bool lblClipped = is_text_clipped(g, uiLbl, isChecked ? fItemBold : fItem, lblBox, singleLine);
                             g.DrawString(uiLbl.c_str(), -1,
                                          isChecked ? &fItemBold : &fItem,
-                                         Gdiplus::RectF(textX, rRow.Y, std::max(sf(10.0f), rRow.GetRight() - textX - sf(8.0f)), rRow.Height),
-                                         &singleLine, isChecked ? &brAccent : &brText);
+                                         lblBox, &singleLine, isChecked ? &brAccent : &brText);
+
+                            POINT lTl{static_cast<LONG>(lblBox.X), static_cast<LONG>(std::max(listTop, lblBox.Y))};
+                            POINT lBr{static_cast<LONG>(lblBox.GetRight()), static_cast<LONG>(std::min(listBottom, lblBox.GetBottom()))};
+                            ClientToScreen(hwnd, &lTl);
+                            ClientToScreen(hwnd, &lBr);
+                            RECT rowHit{lTl.x, lTl.y, lBr.x, lBr.y};
+                            st->pickerTips.register_zone(9100 + idx, rowHit, uiLbl, lblClipped);
 
                             st->itemRects[st->itemCount] = RECT{
                                 static_cast<LONG>(rRow.X),
@@ -774,6 +1145,7 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                             };
                             st->itemIndices[st->itemCount] = idx;
                             ++st->itemCount;
+                            (void)isFocused;
                         }
                         g.ResetClip();
 
@@ -781,14 +1153,14 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                             float trackX = ix + rowsW + sliderGap;
                             float trackH = std::max(sf(30.0f), availH);
                             Gdiplus::RectF rTrack(trackX, listTop, sliderW, trackH);
-                            draw_flat_box(g, rTrack, UiColor::SlotBg(), UiColor::Border());
+                            draw_flat_box(g, rTrack, UiColor::SlotBg(), UiColor::Border(), true);
 
                             float thumbH = std::max(sf(22.0f), trackH * (static_cast<float>(visibleRows) / static_cast<float>(total)));
                             thumbH = std::min(thumbH, trackH);
                             float ratio = (st->maxOffset > 0.0f) ? (st->scrollOffset / st->maxOffset) : 0.0f;
                             float thumbY = listTop + ratio * (trackH - thumbH);
                             Gdiplus::RectF rThumb(trackX, thumbY, sliderW, thumbH);
-                            draw_flat_box(g, rThumb, UiColor::Accent(), UiColor::AccentLight());
+                            draw_flat_box(g, rThumb, UiColor::Accent(), UiColor::AccentLight(), false);
 
                             st->trackRect = RECT{
                                 static_cast<LONG>(rTrack.X),
@@ -808,12 +1180,12 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                         }
 
                         Gdiplus::RectF rOk(ix, panelR.GetBottom() - btnH - sf(10.0f), iw, btnH);
-                        draw_flat_box(g, rOk, UiColor::Accent(), UiColor::AccentLight());
+                        draw_flat_box(g, rOk, UiColor::Accent(), UiColor::AccentLight(), false);
                         Gdiplus::StringFormat okFmt;
                         okFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
                         okFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                        Gdiplus::SolidBrush brOkTxt(Gdiplus::Color(255, 12, 14, 16));
-                        g.DrawString(TR(L"Apply Selection", L"Применить выбор"), -1, &fBtn, rOk, &okFmt, &brOkTxt);
+                        Gdiplus::SolidBrush brOkTxt(UiColor::DarkInk());
+                        g.DrawString(AppText::ApplySelectionBtn, -1, &fBtn, rOk, &okFmt, &brOkTxt);
                         st->okBtnRect = RECT{
                             static_cast<LONG>(rOk.X),
                             static_cast<LONG>(rOk.Y),
@@ -827,6 +1199,10 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                     DeleteObject(memBmp);
                     DeleteDC(memDC);
                     EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                case WM_DESTROY: {
+                    if (st) st->pickerTips.destroy();
                     return 0;
                 }
             }
@@ -843,25 +1219,30 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
 
     TrackPickerState state{};
     state.title = title;
+    state.fullTitle = title;
     state.variants = variants;
     for (const auto& c : initialCodes) {
         if (!c.empty()) state.checkedCodes.insert(c);
     }
 
-    int pw = MulDiv(440, static_cast<int>(g_dpi), 96);
-    int ph = MulDiv(540, static_cast<int>(g_dpi), 96);
+    int pw = s(UiMetrics::TrackPickerW);
+    int ph = s(UiMetrics::TrackPickerH);
 
     EnableWindow(owner, FALSE);
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        0,
         L"VideoDownloaderTrackPicker",
-        TR(L"Select Tracks / Language", L"Выбор дорожек и языка"),
+        AppText::TrackPickerTitle,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT, pw, ph,
         owner, nullptr, hInst, &state
     );
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(dlg, 20, &darkMode, sizeof(darkMode));
+    COLORREF capCol = RGB(25, 25, 25);
+    DwmSetWindowAttribute(dlg, 35, &capCol, sizeof(capCol));
+    COLORREF brdCol = RGB(41, 41, 41);
+    DwmSetWindowAttribute(dlg, 34, &brdCol, sizeof(brdCol));
     center_window(dlg, owner);
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
@@ -898,13 +1279,13 @@ void apply_fetched_metadata_to_ui(MetaResult* res) {
         s_loadedUrl = res->source_url;
         s_metaPlatform = flatten_single_line(res->platform);
         std::wstring cleanTitle = flatten_single_line(res->title);
-        s_metaTitle = cleanTitle.empty() ? TR(L"Untitled", L"Без названия") : cleanTitle;
+        s_metaTitle = cleanTitle.empty() ? AppText::UntitledVideo : cleanTitle;
         s_lastFetchedTitle = res->title;
         s_lastFetchedUploader = res->uploader;
         s_lastFetchedDuration = res->duration;
         s_lastFetchedThumb = res->thumb_bytes;
         std::wstring cleanAuthor = flatten_single_line(res->uploader);
-        s_metaAuthor = TR(L"Author: ", L"Автор: ") + (cleanAuthor.empty() ? L"-" : cleanAuthor);
+        s_metaAuthor = std::wstring(AppText::AuthorPrefix) + (cleanAuthor.empty() ? L"-" : cleanAuthor);
         s_metaDuration = res->duration.empty() ? L"-" : res->duration;
     } else {
         s_metaLoaded = false;
@@ -912,15 +1293,14 @@ void apply_fetched_metadata_to_ui(MetaResult* res) {
         s_selectedLangCode.clear();
         s_selectedLangs.clear();
         s_trackVariants.clear();
-        s_metaTitle = TR(L"Failed to fetch info", L"Не удалось получить данные");
+        s_metaPlatform = L"-";
+        s_metaTitle = AppText::FetchFailedTitle;
         s_lastFetchedTitle.clear();
         s_lastFetchedUploader.clear();
         s_lastFetchedDuration.clear();
         s_lastFetchedThumb.clear();
         std::wstring cleanErr = flatten_single_line(res->error_msg);
-        s_metaAuthor = cleanErr.empty()
-            ? TR(L"Unsupported link or network error", L"Ссылка не поддерживается или нет сети")
-            : cleanErr;
+        s_metaAuthor = cleanErr.empty() ? AppText::InvalidUrlError : cleanErr;
         s_metaDuration = L"-";
     }
 
@@ -928,8 +1308,12 @@ void apply_fetched_metadata_to_ui(MetaResult* res) {
     sync_options_enabled_state();
 
     clear_preview_image();
-    if (!res->thumb_bytes.empty()) {
+    if (res->ok && !res->thumb_bytes.empty()) {
         s_previewImg = load_image_from_bytes(res->thumb_bytes, &s_previewStream);
+        s_previewFadeAlpha = 0.08f;
+        if (g_hwnd && IsWindow(g_hwnd)) {
+            SetTimer(g_hwnd, IDT_FETCH_PULSE, 16, nullptr);
+        }
     }
 
     if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -944,37 +1328,11 @@ void maybe_show_track_picker_and_apply(MetaResult* res) {
         return;
     }
 
-    std::wstring title = res->title.empty() ? TR(L"Untitled", L"Без названия") : res->title;
+    std::wstring title = res->title.empty() ? AppText::UntitledVideo : res->title;
     std::vector<std::wstring> chosen = show_track_picker_dialog(g_hwnd, title, res->track_variants, {});
     apply_fetched_metadata_to_ui(res);
     apply_tracks_selection_to_ui(chosen);
     delete res;
-}
-
-LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                  UINT_PTR, DWORD_PTR) {
-    if (msg == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        if (wParam == 'A') {
-            SendMessageW(hwnd, EM_SETSEL, 0, -1);
-            return 0;
-        }
-    }
-    LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-    if (hwnd == s_editUrl && (msg == WM_CHAR || msg == WM_PASTE || msg == WM_CUT || msg == WM_CLEAR || msg == WM_KEYDOWN)) {
-        std::wstring curUrl = trim_w(get_window_wstr(s_editUrl));
-        if (!curUrl.empty() && s_urlErrorAlpha > 0.0f) {
-            clear_url_inline_error();
-        }
-        if (curUrl != s_loadedUrl) {
-            s_metaLoaded = false;
-            s_lastFetchedTitle.clear();
-            s_selectedLangCode.clear();
-            s_selectedLangs.clear();
-            s_trackVariants.clear();
-            sync_options_enabled_state();
-        }
-    }
-    return res;
 }
 
 LRESULT CALLBACK TracksBtnSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -1005,7 +1363,7 @@ void open_selector_popup(HWND anchorBtn, const std::vector<std::wstring>& items,
     RECT r{};
     GetWindowRect(anchorBtn, &r);
     s_activeMenuItems = items;
-    s_activeMenuWidth = std::max(110, static_cast<int>(r.right - r.left));
+    s_activeMenuWidth = std::max(140, static_cast<int>(r.right - r.left));
 
     HMENU hMenu = CreatePopupMenu();
     for (size_t i = 0; i < items.size(); ++i) {
@@ -1034,20 +1392,18 @@ void recreate_fonts_and_layout(HWND hwnd) {
     if (s_fontRegular) DeleteObject(s_fontRegular);
     if (s_fontBold) DeleteObject(s_fontBold);
 
-    s_fontRegular = CreateFontW(-s(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    s_fontBold = CreateFontW(-s(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    s_fontRegular = create_ui_font(UiMetrics::WinFontRegularHeight, FW_NORMAL);
+    s_fontBold = create_ui_font(UiMetrics::WinFontBoldHeight, FW_SEMIBOLD);
 
     RightLayoutMetrics m = calc_right_layout(hwnd);
-    int gap = s(10);
+    int gap = s(UiMetrics::SecGap);
 
-    int fetchW = s(112);
-    SetWindowPos(s_editUrl, nullptr, m.innerX, m.b1Top + s(10), std::max(s(80), m.innerW - fetchW - gap), s(28),
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnFetch, nullptr, m.innerX + m.innerW - fetchW, m.b1Top + s(10), fetchW, s(28),
+    int fetchW = s(UiMetrics::FetchBtnW);
+    int editH = s(28);
+    int editTop = m.b1Top + s(10);
+    int editUrlW = std::max(s(80), m.innerW - fetchW - gap);
+    s_boxUrl.rect = RECT{m.innerX, editTop, m.innerX + editUrlW, editTop + editH};
+    SetWindowPos(s_btnFetch, nullptr, m.innerX + m.innerW - fetchW, editTop, fetchW, editH,
                  SWP_NOZORDER | SWP_NOACTIVATE);
 
     BOOL showTracks = (s_metaLoaded && !g_fetchingMeta.load() && s_trackVariants.size() > 1) ? TRUE : FALSE;
@@ -1055,42 +1411,46 @@ void recreate_fonts_and_layout(HWND hwnd) {
 
     int comboTop = m.b2Top + s(43);
     int halfW = (m.innerW - gap) / 2;
-    SetWindowPos(s_lblFormat, nullptr, m.innerX, comboTop, halfW, s(16), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnFormat, nullptr, m.innerX, comboTop + s(18), halfW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
+    int rightColX = m.innerX + halfW + gap;
+    int rightColW = std::max(s(60), (m.innerX + m.innerW) - rightColX);
 
-    SetWindowPos(s_lblQuality, nullptr, m.innerX + halfW + gap, comboTop, halfW, s(16), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnQuality, nullptr, m.innerX + halfW + gap, comboTop + s(18), halfW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(s_btnFormat, nullptr, m.innerX, comboTop + s(18), halfW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(s_btnQuality, nullptr, rightColX, comboTop + s(18), rightColW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
 
     int dirY = m.b3Top + s(12);
-    int openW = s(72);
-    int browseW = s(74);
-    int dGap = s(8);
+    int openW = s(UiMetrics::OpenDirBtnW);
+    int browseW = s(UiMetrics::BrowseDirBtnW);
+    int dGap = s(UiMetrics::DirBtnGap);
     int editDirW = std::max(s(70), m.innerW - browseW - openW - dGap * 2);
-    SetWindowPos(s_editDir, nullptr, m.innerX, dirY, editDirW, s(28), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnBrowse, nullptr, m.innerX + editDirW + dGap, dirY, browseW, s(28), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnOpenDir, nullptr, m.innerX + editDirW + dGap + browseW + dGap, dirY, openW, s(28), SWP_NOZORDER | SWP_NOACTIVATE);
+    s_boxDir.rect = RECT{m.innerX, dirY, m.innerX + editDirW, dirY + editH};
+    SetWindowPos(s_btnBrowse, nullptr, m.innerX + editDirW + dGap, dirY, browseW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(s_btnOpenDir, nullptr, m.innerX + editDirW + dGap + browseW + dGap, dirY, openW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
 
     int addY = dirY + s(38);
     SetWindowPos(s_btnAdd, nullptr, m.innerX, addY, m.innerW, s(34), SWP_NOZORDER | SWP_NOACTIVATE);
 
     HWND controls[] = {
-        s_editUrl, s_btnFetch, s_radioAudio, s_radioVideo, s_btnTracks,
-        s_lblFormat, s_btnFormat, s_lblQuality, s_btnQuality,
-        s_editDir, s_btnBrowse, s_btnOpenDir
+        s_btnFetch, s_radioAudio, s_radioVideo, s_btnTracks,
+        s_btnFormat, s_btnQuality, s_btnBrowse, s_btnOpenDir
     };
     for (HWND c : controls) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(s_fontRegular), TRUE);
     }
     SendMessageW(s_btnAdd, WM_SETFONT, reinterpret_cast<WPARAM>(s_fontBold), TRUE);
+
     sync_options_enabled_state();
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void trigger_fetch_metadata() {
-    if (g_fetchingMeta.load()) return;
-    std::wstring url = trim_w(get_window_wstr(s_editUrl));
+    if (g_fetchingMeta.load() || s_finishingFetchAnim) return;
+    std::wstring url = trim_w(s_boxUrl.text);
     if (url.empty()) {
-        show_url_inline_error(TR(L"Paste a link first", L"Сначала вставь ссылку"));
+        show_empty_url_error();
+        return;
+    }
+    if (url.find(L"://") == std::wstring::npos || url.find(L'.') == std::wstring::npos) {
+        show_invalid_url_error(AppText::InvalidUrlError);
         return;
     }
 
@@ -1101,26 +1461,30 @@ void trigger_fetch_metadata() {
     s_selectedLangCode.clear();
     s_selectedLangs.clear();
     s_trackVariants.clear();
-    EnableWindow(s_btnFetch, FALSE);
     sync_options_enabled_state();
 
-    s_metaPlatform = TR(L"SOURCE: ...", L"ИСТОЧНИК: ...");
-    s_metaTitle = TR(L"Fetching video info", L"Подгрузка данных о видео");
-    s_metaAuthor = TR(L"Please wait", L"Подожди пару секунд");
+    s_metaPlatform = AppText::FetchingSource;
+    s_metaTitle = AppText::FetchingTitle;
+    s_metaAuthor = AppText::FetchingSubtitle;
     s_metaDuration = L"-";
+    start_fetch_pulse();
     InvalidateRect(g_hwnd, nullptr, FALSE);
 
     start_fetch_metadata(url);
 }
 
 void trigger_enqueue_download() {
-    std::wstring url = trim_w(get_window_wstr(s_editUrl));
+    std::wstring url = trim_w(s_boxUrl.text);
     if (url.empty()) {
-        show_url_inline_error(TR(L"Paste a link first", L"Сначала вставь ссылку"));
+        show_empty_url_error();
+        return;
+    }
+    if (url.find(L"://") == std::wstring::npos || url.find(L'.') == std::wstring::npos) {
+        show_invalid_url_error(AppText::InvalidUrlError);
         return;
     }
 
-    if (!s_metaLoaded || g_fetchingMeta.load()) {
+    if (!s_metaLoaded || s_loadedUrl != url || g_fetchingMeta.load() || s_finishingFetchAnim) {
         return;
     }
 
@@ -1130,7 +1494,7 @@ void trigger_enqueue_download() {
         if (mkvIdx >= 0) fmtIdx = mkvIdx;
     }
 
-    std::wstring saveDir = trim_w(get_window_wstr(s_editDir));
+    std::wstring saveDir = trim_w(s_boxDir.text);
     enqueue_download_task(url, saveDir, s_isAudioMode, fmtIdx, s_selectedQualityIdx,
                           s_selectedLangCode, s_selectedLangs, s_trackVariants,
                           s_lastFetchedTitle, s_lastFetchedUploader,
@@ -1149,9 +1513,9 @@ void browse_folder() {
         if (SUCCEEDED(pfd->GetOptions(&opts))) {
             pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
         }
-        pfd->SetTitle(TR(L"Select Output Folder", L"Выбери папку для сохранения"));
+        pfd->SetTitle(AppText::BrowseDialogTitle);
 
-        std::wstring curDir = trim_w(get_window_wstr(s_editDir));
+        std::wstring curDir = trim_w(s_boxDir.text);
         if (!curDir.empty()) {
             IShellItem* pCur = nullptr;
             if (SUCCEEDED(SHCreateItemFromParsingName(curDir.c_str(), nullptr, IID_PPV_ARGS(&pCur))) && pCur) {
@@ -1165,8 +1529,12 @@ void browse_folder() {
             if (SUCCEEDED(pfd->GetResult(&pItem)) && pItem) {
                 PWSTR pszPath = nullptr;
                 if (SUCCEEDED(pItem->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
-                    SetWindowTextW(s_editDir, pszPath);
+                    s_boxDir.text = pszPath;
+                    s_boxDir.caretPos = s_boxDir.text.size();
+                    s_boxDir.selAnchor = s_boxDir.caretPos;
+                    s_boxDir.scrollX = 0.0f;
                     CoTaskMemFree(pszPath);
+                    if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
                 }
                 pItem->Release();
             }
@@ -1199,7 +1567,7 @@ std::wstring format_task_tracks_summary(const QueueTask& t) {
         return out;
     }
     if (!t.langCode.empty()) return t.langCode;
-    return TR(L"Default / Auto", L"По умолчанию / Авто");
+    return AppText::DefaultAutoTrack;
 }
 
 std::wstring format_task_format_name(const QueueTask& t) {
@@ -1250,15 +1618,15 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (data) {
                 POINT pt{LOWORD(lParam), HIWORD(lParam)};
                 if (PtInRect(&data->authorLinkRect, pt)) {
-                    ShellExecuteW(hwnd, L"open", kUrlAuthorGitHub, nullptr, nullptr, SW_SHOWNORMAL);
+                    ShellExecuteW(hwnd, L"open", AppLinks::AuthorGitHub, nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
                 if (PtInRect(&data->ytdlpLinkRect, pt)) {
-                    ShellExecuteW(hwnd, L"open", kUrlYtDlp, nullptr, nullptr, SW_SHOWNORMAL);
+                    ShellExecuteW(hwnd, L"open", AppLinks::YtDlpReleases, nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
                 if (PtInRect(&data->ffmpegLinkRect, pt)) {
-                    ShellExecuteW(hwnd, L"open", kUrlFfmpeg, nullptr, nullptr, SW_SHOWNORMAL);
+                    ShellExecuteW(hwnd, L"open", AppLinks::FfmpegBuilds, nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
             }
@@ -1287,7 +1655,7 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             float innerW = static_cast<float>(w) - innerX * 2.0f;
 
             Gdiplus::RectF boxR(pad, pad, static_cast<float>(w) - pad * 2.0f, static_cast<float>(h) - pad * 2.0f);
-            draw_flat_box(g, boxR, UiColor::Panel(), UiColor::Border());
+            draw_flat_box(g, boxR, UiColor::Panel(), UiColor::Border(), true);
             g.SetClip(boxR);
 
             Gdiplus::FontFamily ff(L"Segoe UI");
@@ -1315,33 +1683,33 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 y += sf(40.0f);
 
                 std::wstring uiUploader = flatten_single_line(data->task.uploader);
-                std::wstring authLine = TR(L"Author: ", L"Автор: ") + (uiUploader.empty() ? L"-" : uiUploader);
+                std::wstring authLine = std::wstring(AppText::AuthorPrefix) + (uiUploader.empty() ? L"-" : uiUploader);
                 g.DrawString(authLine.c_str(), -1, &fAuthor,
                              Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brAccent);
                 y += sf(26.0f);
 
                 float thumbH = sf(144.0f);
                 Gdiplus::RectF thumbSlot(innerX, y, innerW, thumbH);
-                draw_flat_box(g, thumbSlot, UiColor::SlotBg(), UiColor::Border());
+                draw_flat_box(g, thumbSlot, UiColor::SlotBg(), UiColor::Border(), true);
                 if (data->img && data->img->GetLastStatus() == Gdiplus::Ok) {
                     draw_image_aspect_fit(g, data->img, thumbSlot);
                 } else {
                     Gdiplus::StringFormat cFmt;
                     cFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
                     cFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-                    g.DrawString(TR(L"No Thumbnail", L"Нет превью"), -1, &fMeta, thumbSlot, &cFmt, &brSub);
+                    g.DrawString(AppText::NoThumbnailText, -1, &fMeta, thumbSlot, &cFmt, &brSub);
                 }
 
                 y = thumbSlot.GetBottom() + sf(12.0f);
-                g.DrawString((TR(L"Save to: ", L"Куда сохранять: ") + data->task.saveDir).c_str(), -1, &fMeta,
+                g.DrawString((std::wstring(AppText::SaveToPrefix) + data->task.saveDir).c_str(), -1, &fMeta,
                              Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
                 y += sf(21.0f);
-                g.DrawString((TR(L"Tracks: ", L"Дорожки: ") + format_task_tracks_summary(data->task)).c_str(), -1, &fMeta,
+                g.DrawString((std::wstring(AppText::TracksFieldPrefix) + format_task_tracks_summary(data->task)).c_str(), -1, &fMeta,
                              Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
                 y += sf(21.0f);
-                g.DrawString((TR(L"Format: ", L"Формат: ") + format_task_format_name(data->task)).c_str(), -1, &fMeta,
+                g.DrawString((std::wstring(AppText::FormatFieldPrefix) + format_task_format_name(data->task)).c_str(), -1, &fMeta,
                              Gdiplus::RectF(innerX, y, innerW, sf(20.0f)), &singleLine, &brSub);
 
                 y += sf(21.0f);
@@ -1355,7 +1723,7 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 g.DrawLine(&sepPen, innerX, y, innerX + innerW, y);
                 y += sf(8.0f);
 
-                std::wstring prefix = TR(L"By ", L"Автор: ");
+                std::wstring prefix = AppText::ByPrefix;
                 std::wstring authorName = L"NIKhamster";
                 Gdiplus::RectF prefBox(innerX, y, innerW, sf(18.0f));
                 Gdiplus::RectF prefMeas{};
@@ -1461,19 +1829,23 @@ void open_task_details_window(const QueueTask& task) {
     payload->taskId = task.id;
     payload->task = task;
 
-    int pw = MulDiv(460, static_cast<int>(g_dpi), 96);
-    int ph = MulDiv(526, static_cast<int>(g_dpi), 96);
+    int pw = s(UiMetrics::DetailsPopupW);
+    int ph = s(UiMetrics::DetailsPopupH);
 
     g_popupHwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        0,
         L"VideoDownloaderTaskPopup",
-        TR(L"Download Details", L"Информация о загрузке"),
+        AppText::TaskDetailsTitle,
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT, pw, ph,
         g_hwnd, nullptr, hInst, payload
     );
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(g_popupHwnd, 20, &darkMode, sizeof(darkMode));
+    COLORREF capCol = RGB(25, 25, 25);
+    DwmSetWindowAttribute(g_popupHwnd, 35, &capCol, sizeof(capCol));
+    COLORREF brdCol = RGB(41, 41, 41);
+    DwmSetWindowAttribute(g_popupHwnd, 34, &brdCol, sizeof(brdCol));
     center_window(g_popupHwnd, g_hwnd);
     ShowWindow(g_popupHwnd, SW_SHOW);
     UpdateWindow(g_popupHwnd);
@@ -1496,7 +1868,7 @@ void draw_menu_item(const DRAWITEMSTRUCT* dis) {
     Gdiplus::Graphics g(memDC);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-    Gdiplus::SolidBrush bg(selected ? UiColor::Accent() : UiColor::Card());
+    Gdiplus::SolidBrush bg(selected ? UiColor::MenuHover() : UiColor::MenuBg());
     g.FillRectangle(&bg, 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
 
     if (checked && !selected) {
@@ -1510,7 +1882,7 @@ void draw_menu_item(const DRAWITEMSTRUCT* dis) {
 
     Gdiplus::FontFamily ff(L"Segoe UI");
     Gdiplus::Font fItem(&ff, 8.8f, (selected || checked) ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
-    Gdiplus::SolidBrush brText(selected ? Gdiplus::Color(255, 12, 14, 16) : UiColor::TextMain());
+    Gdiplus::SolidBrush brText(selected ? UiColor::TextMain() : (checked ? UiColor::AccentLight() : UiColor::TextMuted()));
 
     Gdiplus::StringFormat sfFmt;
     sfFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1559,19 +1931,19 @@ void draw_custom_button(const DRAWITEMSTRUCT* dis) {
         borderCol = UiColor::Border();
     }
 
-    draw_flat_box(g, Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(w - 1), static_cast<float>(h - 1)), fillCol, borderCol);
+    draw_flat_box(g, Gdiplus::RectF(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)), fillCol, borderCol, true);
 
     wchar_t text[128]{};
     GetWindowTextW(dis->hwndItem, text, 127);
 
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font fBtn(&ff, isPrimary ? 9.5f : 8.6f,
+    Gdiplus::Font fBtn(&ff, isPrimary ? UiMetrics::GdiFontBtnPrimaryPt : UiMetrics::GdiFontBtnSecondaryPt,
                      isPrimary ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
                      Gdiplus::UnitPoint);
 
     Gdiplus::Color txtCol = disabled
         ? UiColor::TextDim()
-        : (isPrimary ? Gdiplus::Color(255, 12, 14, 16) : UiColor::TextMain());
+        : (isPrimary ? UiColor::DarkInk() : UiColor::TextMain());
     Gdiplus::SolidBrush brText(txtCol);
 
     Gdiplus::StringFormat sfFmt;
@@ -1581,9 +1953,10 @@ void draw_custom_button(const DRAWITEMSTRUCT* dis) {
 
     if (isSelector) {
         sfFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+        float textPad = sf(8.0f);
         float arrowBoxW = sf(22.0f);
         g.DrawString(text, -1, &fBtn,
-                     Gdiplus::RectF(sf(9.0f), 0.0f, std::max(sf(10.0f), static_cast<float>(w) - sf(9.0f) - arrowBoxW), static_cast<float>(h)),
+                     Gdiplus::RectF(textPad, 0.0f, std::max(sf(10.0f), static_cast<float>(w) - textPad - arrowBoxW), static_cast<float>(h)),
                      &sfFmt, &brText);
 
         float ax = static_cast<float>(w) - arrowBoxW * 0.5f;
@@ -1630,7 +2003,7 @@ void draw_custom_radio(const DRAWITEMSTRUCT* dis) {
 
     float cy = static_cast<float>(h) * 0.5f;
     float r = sf(6.0f);
-    float leftPad = sf(2.0f);
+    float leftPad = sf(1.0f);
     Gdiplus::RectF circleRect(leftPad, cy - r, r * 2.0f, r * 2.0f);
 
     Gdiplus::Pen ringPen(disabled
@@ -1650,7 +2023,7 @@ void draw_custom_radio(const DRAWITEMSTRUCT* dis) {
     GetWindowTextW(dis->hwndItem, text, 127);
 
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font fLbl(&ff, 8.8f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font fLbl(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
     Gdiplus::SolidBrush brText(disabled
         ? UiColor::TextDim()
         : (checked ? UiColor::TextMain() : UiColor::TextMuted()));
@@ -1687,8 +2060,8 @@ void paint_window(HWND hwnd) {
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
     RightLayoutMetrics m = calc_right_layout(hwnd);
-    float pad = sf(12.0f);
-    float colGap = sf(12.0f);
+    float pad = sf(static_cast<float>(UiMetrics::OuterPad));
+    float colGap = sf(static_cast<float>(UiMetrics::ColGap));
     float panelH = static_cast<float>(h) - pad * 2.0f;
     float leftW = std::floor((static_cast<float>(w) - pad * 2.0f - colGap) * 0.50f);
 
@@ -1699,7 +2072,7 @@ void paint_window(HWND hwnd) {
     Gdiplus::Color borderCol = UiColor::Border();
 
     Gdiplus::RectF leftPanelR(pad, pad, leftW, panelH);
-    draw_flat_box(g, leftPanelR, panelFill, borderCol);
+    draw_flat_box(g, leftPanelR, panelFill, borderCol, true);
 
     Gdiplus::RectF b1R(static_cast<float>(m.rightX), static_cast<float>(m.b1Top),
                        static_cast<float>(m.rightW), static_cast<float>(m.b1H));
@@ -1708,19 +2081,19 @@ void paint_window(HWND hwnd) {
     Gdiplus::RectF b3R(static_cast<float>(m.rightX), static_cast<float>(m.b3Top),
                        static_cast<float>(m.rightW), static_cast<float>(m.b3H));
 
-    draw_flat_box(g, b1R, panelFill, borderCol);
-    draw_flat_box(g, b2R, panelFill, borderCol);
-    draw_flat_box(g, b3R, panelFill, borderCol);
+    draw_flat_box(g, b1R, panelFill, borderCol, true);
+    draw_flat_box(g, b2R, panelFill, borderCol, true);
+    draw_flat_box(g, b3R, panelFill, borderCol, true);
 
     Gdiplus::FontFamily ff(L"Segoe UI");
-    Gdiplus::Font fHeader(&ff, 8.8f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font fBadge(&ff, 8.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font fTitle(&ff, 9.2f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font fSub(&ff, 8.2f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
-    Gdiplus::Font fItemTitle(&ff, 8.8f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font fItemMeta(&ff, 8.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
-    Gdiplus::Font fPct(&ff, 9.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font fClose(&ff, 9.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+    Gdiplus::Font fHeader(&ff, UiMetrics::GdiFontHeaderPt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+    Gdiplus::Font fBadge(&ff, UiMetrics::GdiFontBadgePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+    Gdiplus::Font fTitle(&ff, UiMetrics::GdiFontTitlePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+    Gdiplus::Font fSub(&ff, UiMetrics::GdiFontSubPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font fItemTitle(&ff, UiMetrics::GdiFontItemTitlePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+    Gdiplus::Font fItemMeta(&ff, UiMetrics::GdiFontItemMetaPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    Gdiplus::Font fPct(&ff, UiMetrics::GdiFontPctPt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+    Gdiplus::Font fClose(&ff, UiMetrics::GdiFontClosePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
 
     Gdiplus::SolidBrush brHeader(UiColor::TextMuted());
     Gdiplus::SolidBrush brAccent(UiColor::Accent());
@@ -1746,15 +2119,13 @@ void paint_window(HWND hwnd) {
     }
 
     g.SetClip(leftPanelR);
-    std::wstring qHdr = TR(L"DOWNLOADS & QUEUE (", L"ЗАГРУЗКИ И ОЧЕРЕДЬ (") + std::to_wstring(snapshot.size()) + L")";
+    std::wstring qHdr = std::wstring(AppText::QueueHeaderPrefix) + std::to_wstring(snapshot.size()) + L")";
     g.DrawString(qHdr.c_str(), -1, &fHeader, Gdiplus::RectF(pad + sf(12.0f), pad + sf(10.0f), leftW - sf(24.0f), sf(20.0f)),
                  &singleLine, &brHeader);
 
     if (snapshot.empty()) {
         Gdiplus::RectF emptyRect(pad + sf(12.0f), pad + sf(36.0f), leftW - sf(24.0f), sf(22.0f));
-        g.DrawString(TR(L"Empty - paste a link on the right, click Fetch Info and add a task",
-                        L"Пусто - вставь ссылку справа, нажми Получить инфо и добавь задачу"),
-                     -1, &fItemMeta, emptyRect, &singleLine, &brSub);
+        g.DrawString(AppText::QueueEmptyText, -1, &fItemMeta, emptyRect, &singleLine, &brSub);
     } else {
         float rowTop = pad + sf(34.0f);
         float rowH = sf(66.0f);
@@ -1778,7 +2149,7 @@ void paint_window(HWND hwnd) {
                 static_cast<LONG>(rCard.GetBottom())
             };
 
-            draw_flat_box(g, rCard, UiColor::Card(), UiColor::Border());
+            draw_flat_box(g, rCard, UiColor::Card(), UiColor::Border(), true);
             g.SetClip(rCard);
 
             float lx = rCard.X + sf(10.0f);
@@ -1792,7 +2163,7 @@ void paint_window(HWND hwnd) {
                 static_cast<LONG>(rClose.GetBottom())
             };
 
-            draw_flat_box(g, rClose, UiColor::BtnIdle(), UiColor::Border());
+            draw_flat_box(g, rClose, UiColor::BtnIdle(), UiColor::Border(), true);
             Gdiplus::StringFormat cFmt;
             cFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
             cFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1857,58 +2228,70 @@ void paint_window(HWND hwnd) {
     g.ResetClip();
 
     g.SetClip(b1R);
+    draw_gdi_textbox(hwnd, g, s_boxUrl);
 
-    if (s_urlErrorAlpha > 0.005f && s_editUrl && IsWindow(s_editUrl)) {
-        RECT er{};
-        if (GetWindowRect(s_editUrl, &er)) {
-            POINT tl{er.left, er.top};
-            POINT br{er.right, er.bottom};
-            ScreenToClient(hwnd, &tl);
-            ScreenToClient(hwnd, &br);
-
-            Gdiplus::Color animBorder = lerp_color(UiColor::Border(), UiColor::ErrorRed(), s_urlErrorAlpha);
-            Gdiplus::Pen errPen(animBorder, sf(1.6f));
-            Gdiplus::RectF editFrame(
-                static_cast<float>(tl.x) - sf(1.0f),
-                static_cast<float>(tl.y) - sf(1.0f),
-                static_cast<float>(br.x - tl.x) + sf(2.0f),
-                static_cast<float>(br.y - tl.y) + sf(2.0f)
-            );
-            g.DrawRectangle(&errPen, editFrame);
-
-            if (!s_urlErrorText.empty()) {
-                BYTE alphaByte = static_cast<BYTE>(std::clamp(std::lround(s_urlErrorAlpha * 255.0f), 0L, 255L));
-                Gdiplus::Color baseErr = UiColor::ErrorRed();
-                Gdiplus::SolidBrush animTxtBrush(Gdiplus::Color(alphaByte, baseErr.GetR(), baseErr.GetG(), baseErr.GetB()));
-                Gdiplus::RectF errTxtR(
-                    static_cast<float>(tl.x),
-                    static_cast<float>(br.y) + sf(1.0f),
-                    static_cast<float>(br.x - tl.x),
-                    sf(14.0f)
-                );
-                g.DrawString(s_urlErrorText.c_str(), -1, &fItemMeta, errTxtR, &singleLine, &animTxtBrush);
-            }
-        }
+    if (s_urlErrorAlpha > 0.005f && !s_urlErrorText.empty()) {
+        BYTE alphaByte = static_cast<BYTE>(std::clamp(std::lround(s_urlErrorAlpha * 255.0f), 0L, 255L));
+        Gdiplus::Color baseErr = UiColor::ErrorRed();
+        Gdiplus::SolidBrush animTxtBrush(Gdiplus::Color(alphaByte, baseErr.GetR(), baseErr.GetG(), baseErr.GetB()));
+        Gdiplus::RectF errTxtR(
+            static_cast<float>(s_boxUrl.rect.left),
+            static_cast<float>(s_boxUrl.rect.bottom) + sf(1.0f),
+            static_cast<float>(s_boxUrl.rect.right - s_boxUrl.rect.left),
+            sf(14.0f)
+        );
+        g.DrawString(s_urlErrorText.c_str(), -1, &fItemMeta, errTxtR, &singleLine, &animTxtBrush);
     }
 
     float infoY = static_cast<float>(m.b1Top) + sf(60.0f);
     float thumbW = sf(122.0f);
     float thumbH = sf(94.0f);
     Gdiplus::RectF thumbRect(static_cast<float>(m.innerX), infoY, thumbW, thumbH);
-    draw_flat_box(g, thumbRect, UiColor::SlotBg(), UiColor::Border());
+    draw_flat_box(g, thumbRect, UiColor::SlotBg(), UiColor::Border(), true);
 
+    bool fetchingNow = g_fetchingMeta.load() || s_finishingFetchAnim;
     if (s_previewImg && s_previewImg->GetLastStatus() == Gdiplus::Ok) {
-        draw_image_aspect_fit(g, s_previewImg, thumbRect);
+        draw_preview_smooth(g, s_previewImg, thumbRect, s_previewFadeAlpha);
+    } else if (fetchingNow) {
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        float diam = std::min(thumbRect.Width, thumbRect.Height) * 0.56f;
+        float cx = thumbRect.X + thumbRect.Width * 0.5f;
+        float cy = thumbRect.Y + thumbRect.Height * 0.5f;
+        float r = diam * 0.5f;
+        float penW = sf(3.2f);
+
+        Gdiplus::RectF arcBox(cx - r, cy - r, diam, diam);
+        Gdiplus::Pen trackPen(UiColor::Border(), penW);
+        g.DrawEllipse(&trackPen, arcBox);
+
+        float clampedPct = std::clamp(s_smoothFetchPct, 0.0f, 100.0f);
+        float sweepAngle = (clampedPct / 100.0f) * 360.0f;
+        if (sweepAngle > 0.5f) {
+            Gdiplus::Pen spinPen(UiColor::Accent(), penW);
+            spinPen.SetStartCap(Gdiplus::LineCapRound);
+            spinPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawArc(&spinPen, arcBox, -90.0f, sweepAngle);
+        }
+
+        int shownPct = static_cast<int>(std::lround(clampedPct));
+        std::wstring pctText = std::to_wstring(std::clamp(shownPct, 0, 100)) + L"%";
+        Gdiplus::StringFormat sfCenter;
+        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        g.DrawString(pctText.c_str(), -1, &fBadge, arcBox, &sfCenter, &brWhite);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
     } else {
         Gdiplus::StringFormat sfCenter;
         sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        g.DrawString(TR(L"THUMBNAIL", L"ОБЛОЖКА"), -1, &fBadge, thumbRect, &sfCenter, &brSub);
+        g.DrawString(AppText::ThumbnailPlaceholder, -1, &fBadge, thumbRect, &sfCenter, &brSub);
     }
 
     float metaX = thumbRect.GetRight() + sf(10.0f);
-    float metaW = std::max(sf(30.0f), static_cast<float>(m.innerX + m.innerW) - metaX);
+    float metaRight = static_cast<float>(m.innerX + m.innerW);
+    float metaW = std::max(sf(30.0f), metaRight - metaX);
 
     Gdiplus::RectF platRectF(metaX, infoY + sf(2.0f), metaW, sf(16.0f));
     bool platClipped = is_text_clipped(g, s_metaPlatform, fBadge, platRectF, singleLine);
@@ -1923,7 +2306,7 @@ void paint_window(HWND hwnd) {
     if (shortSource.find(L"://") != std::wstring::npos) {
         size_t p = shortSource.rfind(L": ");
         if (p != std::wstring::npos) {
-            shortSource = shortSource.substr(0, p + 2) + TR(L"Link", L"Ссылка");
+            shortSource = shortSource.substr(0, p + 2) + AppText::LinkShort;
         }
     }
     s_tips.register_zone(1, platRc, shortSource, platClipped);
@@ -1954,7 +2337,7 @@ void paint_window(HWND hwnd) {
     };
     s_tips.register_zone(3, authRc, s_metaAuthor, authorClipped);
 
-    std::wstring durLabeled = TR(L"Duration: ", L"Длительность: ") + s_metaDuration;
+    std::wstring durLabeled = std::wstring(AppText::DurationPrefix) + s_metaDuration;
 
     Gdiplus::StringFormat durFmt;
     durFmt.SetAlignment(Gdiplus::StringAlignmentFar);
@@ -1962,6 +2345,31 @@ void paint_window(HWND hwnd) {
     durFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
     g.DrawString(durLabeled.c_str(), -1, &fSub,
                  Gdiplus::RectF(metaX + authW + gapDur, infoY + sf(62.0f), durW, sf(20.0f)), &durFmt, &brSub);
+    g.ResetClip();
+
+    g.SetClip(b2R);
+    Gdiplus::RectF fmtBtnR = child_window_rect_f(hwnd, s_btnFormat);
+    Gdiplus::RectF qualBtnR = child_window_rect_f(hwnd, s_btnQuality);
+    float lblY = static_cast<float>(m.b2Top) + sf(42.0f);
+
+    Gdiplus::Font fFieldLbl(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+    const wchar_t* fmtLblText = s_isAudioMode ? AppText::AudioFormatLbl : AppText::VideoFormatLbl;
+    const wchar_t* qualLblText = s_isAudioMode ? AppText::AudioQualityLbl : AppText::VideoQualityLbl;
+
+    if (fmtBtnR.Width > 1.0f) {
+        g.DrawString(fmtLblText, -1, &fFieldLbl,
+                     Gdiplus::RectF(fmtBtnR.X, lblY, fmtBtnR.Width, sf(17.0f)),
+                     &singleLine, &brSub);
+    }
+    if (qualBtnR.Width > 1.0f) {
+        g.DrawString(qualLblText, -1, &fFieldLbl,
+                     Gdiplus::RectF(qualBtnR.X, lblY, qualBtnR.Width, sf(17.0f)),
+                     &singleLine, &brSub);
+    }
+    g.ResetClip();
+
+    g.SetClip(b3R);
+    draw_gdi_textbox(hwnd, g, s_boxDir);
     g.ResetClip();
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
@@ -1972,7 +2380,7 @@ void paint_window(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
-} // namespace
+}
 
 HWND g_hwnd = nullptr;
 HWND g_popupHwnd = nullptr;
@@ -2001,9 +2409,7 @@ void update_add_button_label() {
         std::lock_guard<std::mutex> lk(g_queueMutex);
         hasAny = !g_tasks.empty();
     }
-    SetWindowTextW(s_btnAdd, hasAny
-        ? TR(L"Add Another", L"Добавить ещё")
-        : TR(L"Add to Queue", L"Добавить в очередь"));
+    SetWindowTextW(s_btnAdd, hasAny ? AppText::AddAnotherBtn : AppText::AddToQueueBtn);
     InvalidateRect(s_btnAdd, nullptr, FALSE);
 }
 
@@ -2013,6 +2419,56 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 1;
 
         case WM_TIMER: {
+            if (wParam == IDT_CARET_BLINK) {
+                if (s_boxUrl.focused || s_boxDir.focused) {
+                    s_caretVisible = !s_caretVisible;
+                    RECT target = s_boxUrl.focused ? s_boxUrl.rect : s_boxDir.rect;
+                    InvalidateRect(hwnd, &target, FALSE);
+                } else {
+                    KillTimer(hwnd, IDT_CARET_BLINK);
+                }
+                return 0;
+            }
+            if (wParam == IDT_FETCH_PULSE) {
+                if (g_fetchingMeta.load() || s_finishingFetchAnim) {
+                    float target = s_finishingFetchAnim
+                        ? 100.0f
+                        : static_cast<float>(std::clamp(g_fetchMetaProgress.load(), 0, 100));
+                    float diff = target - s_smoothFetchPct;
+                    if (std::fabs(diff) > 0.15f) {
+                        s_smoothFetchPct += diff * 0.14f;
+                    } else {
+                        s_smoothFetchPct = target;
+                    }
+                    invalidate_thumb_spinner_zone(hwnd);
+
+                    if (s_finishingFetchAnim && s_smoothFetchPct >= 99.6f) {
+                        s_smoothFetchPct = 100.0f;
+                        MetaResult* doneRes = s_pendingMetaResult;
+                        s_pendingMetaResult = nullptr;
+                        s_finishingFetchAnim = false;
+                        g_fetchMetaProgress.store(0);
+                        if (doneRes) {
+                            maybe_show_track_picker_and_apply(doneRes);
+                        }
+                        if (!s_previewImg) {
+                            KillTimer(hwnd, IDT_FETCH_PULSE);
+                        }
+                    }
+                    return 0;
+                }
+
+                if (s_previewImg && s_previewFadeAlpha < 1.0f) {
+                    s_previewFadeAlpha = std::min(1.0f, s_previewFadeAlpha + 0.06f);
+                    invalidate_thumb_spinner_zone(hwnd);
+                    if (s_previewFadeAlpha >= 1.0f) {
+                        KillTimer(hwnd, IDT_FETCH_PULSE);
+                    }
+                } else {
+                    KillTimer(hwnd, IDT_FETCH_PULSE);
+                }
+                return 0;
+            }
             if (wParam == IDT_URL_ERROR_FADE) {
                 if (s_urlErrorHoldTicks > 0) {
                     --s_urlErrorHoldTicks;
@@ -2037,76 +2493,68 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             s_brushInput = CreateSolidBrush(UiColor::WinEditBg());
             s_brushMenu = CreateSolidBrush(UiColor::WinMenuBg());
 
+            BOOL darkMode = TRUE;
+            DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode));
+            COLORREF capCol = RGB(25, 25, 25);
+            DwmSetWindowAttribute(hwnd, 35, &capCol, sizeof(capCol));
+            COLORREF brdCol = RGB(41, 41, 41);
+            DwmSetWindowAttribute(hwnd, 34, &brdCol, sizeof(brdCol));
+
             if (g_appIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_appIcon));
             if (g_appIconSm) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_appIconSm));
 
-            s_editUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        0, 0, 100, 28, hwnd,
-                                        reinterpret_cast<HMENU>(ID_EDIT_URL), nullptr, nullptr);
-            SendMessageW(s_editUrl, EM_SETCUEBANNER, TRUE,
-                         reinterpret_cast<LPARAM>(TR(L"Paste link", L"Вставь ссылку")));
+            s_boxUrl.placeholder = AppText::UrlPlaceholder;
+            s_boxUrl.isUrl = true;
+            s_boxDir.text = default_save_dir();
+            s_boxDir.caretPos = s_boxDir.text.size();
+            s_boxDir.selAnchor = s_boxDir.caretPos;
+            s_boxDir.isUrl = false;
 
-            s_btnFetch = CreateWindowExW(0, L"BUTTON", TR(L"Fetch Info", L"Получить инфо"),
+            s_btnFetch = CreateWindowExW(0, L"BUTTON", AppText::FetchInfoBtn,
                                          WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                          0, 0, 110, 28, hwnd,
                                          reinterpret_cast<HMENU>(ID_BTN_FETCH), nullptr, nullptr);
 
-            s_radioAudio = CreateWindowExW(0, L"BUTTON", TR(L"Audio Only", L"Только звук"),
+            s_radioAudio = CreateWindowExW(0, L"BUTTON", AppText::AudioOnlyRadio,
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_GROUP,
                                            0, 0, 120, 24, hwnd,
                                            reinterpret_cast<HMENU>(ID_RADIO_AUDIO), nullptr, nullptr);
 
-            s_radioVideo = CreateWindowExW(0, L"BUTTON", TR(L"Video + Audio", L"Видео со звуком"),
+            s_radioVideo = CreateWindowExW(0, L"BUTTON", AppText::VideoAudioRadio,
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            0, 0, 140, 24, hwnd,
                                            reinterpret_cast<HMENU>(ID_RADIO_VIDEO), nullptr, nullptr);
 
-            s_btnTracks = CreateWindowExW(0, L"BUTTON", TR(L"Track", L"Трек"),
+            s_btnTracks = CreateWindowExW(0, L"BUTTON", AppText::TrackSingleBtn,
                                           WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                           0, 0, 92, 24, hwnd,
                                           reinterpret_cast<HMENU>(ID_BTN_TRACKS), nullptr, nullptr);
-
-            s_lblFormat = CreateWindowExW(0, L"STATIC", TR(L"Video Format", L"Формат видео"),
-                                          WS_CHILD | WS_VISIBLE,
-                                          0, 0, 120, 16, hwnd, nullptr, nullptr, nullptr);
 
             s_btnFormat = CreateWindowExW(0, L"BUTTON", L"mp4",
                                           WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                           0, 0, 120, 26, hwnd,
                                           reinterpret_cast<HMENU>(ID_BTN_FORMAT), nullptr, nullptr);
 
-            s_lblQuality = CreateWindowExW(0, L"STATIC", TR(L"Resolution", L"Разрешение"),
-                                           WS_CHILD | WS_VISIBLE,
-                                           0, 0, 120, 16, hwnd, nullptr, nullptr, nullptr);
-
-            s_btnQuality = CreateWindowExW(0, L"BUTTON", TR(L"Best with Audio", L"Лучшее со звуком"),
+            s_btnQuality = CreateWindowExW(0, L"BUTTON", AppText::BestVideoQuality,
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            0, 0, 140, 26, hwnd,
                                            reinterpret_cast<HMENU>(ID_BTN_QUALITY), nullptr, nullptr);
 
-            s_editDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", default_save_dir().c_str(),
-                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        0, 0, 200, 28, hwnd,
-                                        reinterpret_cast<HMENU>(ID_EDIT_DIR), nullptr, nullptr);
-
-            s_btnBrowse = CreateWindowExW(0, L"BUTTON", TR(L"Browse", L"Папка"),
+            s_btnBrowse = CreateWindowExW(0, L"BUTTON", AppText::BrowseFolderBtn,
                                           WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                           0, 0, 74, 28, hwnd,
                                           reinterpret_cast<HMENU>(ID_BTN_BROWSE), nullptr, nullptr);
 
-            s_btnOpenDir = CreateWindowExW(0, L"BUTTON", TR(L"Open", L"Открыть"),
+            s_btnOpenDir = CreateWindowExW(0, L"BUTTON", AppText::OpenFolderBtn,
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            0, 0, 72, 28, hwnd,
                                            reinterpret_cast<HMENU>(ID_BTN_OPEN_DIR), nullptr, nullptr);
 
-            s_btnAdd = CreateWindowExW(0, L"BUTTON", TR(L"Add to Queue", L"Добавить в очередь"),
+            s_btnAdd = CreateWindowExW(0, L"BUTTON", AppText::AddToQueueBtn,
                                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                        0, 0, 240, 34, hwnd,
                                        reinterpret_cast<HMENU>(ID_BTN_ADD), nullptr, nullptr);
 
-            SetWindowSubclass(s_editUrl, EditSubclassProc, 1, 0);
-            SetWindowSubclass(s_editDir, EditSubclassProc, 2, 0);
             SetWindowSubclass(s_btnTracks, TracksBtnSubclassProc, 3, 0);
             s_tips.init(hwnd);
 
@@ -2118,8 +2566,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEMOVE: {
-            POINT pt{LOWORD(lParam), HIWORD(lParam)};
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             s_tips.update_hover(pt);
+
+            GdiTextBox* dragTb = s_boxUrl.dragging ? &s_boxUrl : (s_boxDir.dragging ? &s_boxDir : nullptr);
+            if (dragTb) {
+                HDC hdc = GetDC(hwnd);
+                Gdiplus::Graphics g(hdc);
+                Gdiplus::FontFamily ff(L"Segoe UI");
+                Gdiplus::Font fTxt(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+                Gdiplus::RectF box(
+                    static_cast<float>(dragTb->rect.left),
+                    static_cast<float>(dragTb->rect.top),
+                    static_cast<float>(dragTb->rect.right - dragTb->rect.left),
+                    static_cast<float>(dragTb->rect.bottom - dragTb->rect.top)
+                );
+                dragTb->caretPos = hit_test_textbox_index(g, fTxt, box, *dragTb, static_cast<float>(pt.x));
+                ReleaseDC(hwnd, hdc);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             break;
         }
 
@@ -2146,7 +2612,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDOWN: {
             s_tips.hide();
-            POINT pt{LOWORD(lParam), HIWORD(lParam)};
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+
+            if (PtInRect(&s_boxUrl.rect, pt) || PtInRect(&s_boxDir.rect, pt)) {
+                SetFocus(hwnd);
+                bool hitUrl = PtInRect(&s_boxUrl.rect, pt);
+                if (hitUrl && s_urlErrorAlpha > 0.0f) {
+                    clear_url_inline_error();
+                }
+                s_boxUrl.focused = hitUrl;
+                s_boxDir.focused = !hitUrl;
+                GdiTextBox& tb = hitUrl ? s_boxUrl : s_boxDir;
+                tb.dragging = true;
+                SetCapture(hwnd);
+                reset_caret_blink(hwnd);
+
+                HDC hdc = GetDC(hwnd);
+                Gdiplus::Graphics g(hdc);
+                Gdiplus::FontFamily ff(L"Segoe UI");
+                Gdiplus::Font fTxt(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+                Gdiplus::RectF box(
+                    static_cast<float>(tb.rect.left),
+                    static_cast<float>(tb.rect.top),
+                    static_cast<float>(tb.rect.right - tb.rect.left),
+                    static_cast<float>(tb.rect.bottom - tb.rect.top)
+                );
+                tb.caretPos = hit_test_textbox_index(g, fTxt, box, tb, static_cast<float>(pt.x));
+                if (!(GetKeyState(VK_SHIFT) & 0x8000)) {
+                    tb.selAnchor = tb.caretPos;
+                }
+                ReleaseDC(hwnd, hdc);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            s_boxUrl.focused = false;
+            s_boxDir.focused = false;
+            KillTimer(hwnd, IDT_CARET_BLINK);
+
             int closeId = 0;
             {
                 std::lock_guard<std::mutex> lk(g_queueMutex);
@@ -2161,12 +2664,154 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 remove_single_task(closeId);
                 return 0;
             }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+
+        case WM_LBUTTONUP: {
+            if (s_boxUrl.dragging || s_boxDir.dragging) {
+                s_boxUrl.dragging = false;
+                s_boxDir.dragging = false;
+                ReleaseCapture();
+                return 0;
+            }
+            break;
+        }
+
+        case WM_KEYDOWN: {
+            GdiTextBox* tb = s_boxUrl.focused ? &s_boxUrl : (s_boxDir.focused ? &s_boxDir : nullptr);
+            if (!tb) break;
+
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            if (ctrl && (wParam == 'A' || wParam == L'А')) {
+                tb->selAnchor = 0;
+                tb->caretPos = tb->text.size();
+                reset_caret_blink(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (ctrl && (wParam == 'C' || wParam == L'С')) {
+                copy_selection_to_clipboard(hwnd, *tb);
+                return 0;
+            }
+            if (ctrl && (wParam == 'X' || wParam == L'Ч')) {
+                copy_selection_to_clipboard(hwnd, *tb);
+                size_t a = std::min(tb->caretPos, tb->selAnchor);
+                size_t b = std::max(tb->caretPos, tb->selAnchor);
+                if (b > a) {
+                    tb->text.erase(a, b - a);
+                    tb->caretPos = a;
+                    tb->selAnchor = a;
+                    reset_caret_blink(hwnd);
+                    if (tb->isUrl) on_url_text_changed();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (ctrl && (wParam == 'V' || wParam == L'М')) {
+                paste_from_clipboard(hwnd, *tb);
+                return 0;
+            }
+
+            if (wParam == VK_LEFT) {
+                if (tb->caretPos > 0) --tb->caretPos;
+                if (!shift) tb->selAnchor = tb->caretPos;
+                reset_caret_blink(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == VK_RIGHT) {
+                if (tb->caretPos < tb->text.size()) ++tb->caretPos;
+                if (!shift) tb->selAnchor = tb->caretPos;
+                reset_caret_blink(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == VK_HOME) {
+                tb->caretPos = 0;
+                if (!shift) tb->selAnchor = 0;
+                reset_caret_blink(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == VK_END) {
+                tb->caretPos = tb->text.size();
+                if (!shift) tb->selAnchor = tb->caretPos;
+                reset_caret_blink(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == VK_BACK) {
+                size_t a = std::min(tb->caretPos, tb->selAnchor);
+                size_t b = std::max(tb->caretPos, tb->selAnchor);
+                if (b > a) {
+                    tb->text.erase(a, b - a);
+                    tb->caretPos = a;
+                    tb->selAnchor = a;
+                } else if (tb->caretPos > 0) {
+                    tb->text.erase(tb->caretPos - 1, 1);
+                    --tb->caretPos;
+                    tb->selAnchor = tb->caretPos;
+                }
+                reset_caret_blink(hwnd);
+                if (tb->isUrl) on_url_text_changed();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == VK_DELETE) {
+                size_t a = std::min(tb->caretPos, tb->selAnchor);
+                size_t b = std::max(tb->caretPos, tb->selAnchor);
+                if (b > a) {
+                    tb->text.erase(a, b - a);
+                    tb->caretPos = a;
+                    tb->selAnchor = a;
+                } else if (tb->caretPos < tb->text.size()) {
+                    tb->text.erase(tb->caretPos, 1);
+                    tb->selAnchor = tb->caretPos;
+                }
+                reset_caret_blink(hwnd);
+                if (tb->isUrl) on_url_text_changed();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == VK_RETURN && tb->isUrl) {
+                trigger_fetch_metadata();
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CHAR: {
+            GdiTextBox* tb = s_boxUrl.focused ? &s_boxUrl : (s_boxDir.focused ? &s_boxDir : nullptr);
+            if (!tb) break;
+            if (GetKeyState(VK_CONTROL) & 0x8000) break;
+            wchar_t ch = static_cast<wchar_t>(wParam);
+            if (ch >= 32 && ch != 127) {
+                insert_text_into_box(hwnd, *tb, std::wstring(1, ch));
+                return 0;
+            }
             break;
         }
 
         case WM_RBUTTONDOWN: {
             s_tips.hide();
-            POINT pt{LOWORD(lParam), HIWORD(lParam)};
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+
+            if (PtInRect(&s_boxUrl.rect, pt) || PtInRect(&s_boxDir.rect, pt)) {
+                SetFocus(hwnd);
+                bool hitUrl = PtInRect(&s_boxUrl.rect, pt);
+                if (hitUrl && s_urlErrorAlpha > 0.0f) {
+                    clear_url_inline_error();
+                }
+                s_boxUrl.focused = hitUrl;
+                s_boxDir.focused = !hitUrl;
+                GdiTextBox& tb = hitUrl ? s_boxUrl : s_boxDir;
+                paste_from_clipboard(hwnd, tb);
+                return 0;
+            }
+
             QueueTask target{};
             bool found = false;
             {
@@ -2190,7 +2835,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDBLCLK: {
             s_tips.hide();
-            POINT pt{LOWORD(lParam), HIWORD(lParam)};
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             QueueTask clicked{};
             bool found = false;
             {
@@ -2255,20 +2900,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
-            if (id == ID_EDIT_URL && code == EN_CHANGE) {
-                std::wstring curUrl = trim_w(get_window_wstr(s_editUrl));
-                if (!curUrl.empty() && s_urlErrorAlpha > 0.0f) {
-                    clear_url_inline_error();
-                }
-                if (curUrl != s_loadedUrl) {
-                    s_metaLoaded = false;
-                    s_lastFetchedTitle.clear();
-                    s_selectedLangCode.clear();
-                    s_selectedLangs.clear();
-                    s_trackVariants.clear();
-                    sync_options_enabled_state();
-                }
-            } else if (id == ID_BTN_FETCH && code == BN_CLICKED) {
+            if (id == ID_BTN_FETCH && code == BN_CLICKED) {
                 trigger_fetch_metadata();
             } else if (id == ID_RADIO_AUDIO && code == BN_CLICKED && s_metaLoaded) {
                 populate_mode_options(true);
@@ -2291,15 +2923,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::vector<std::wstring> items;
                 for (const auto& q : qList) items.push_back(q.label);
                 if (items.empty()) {
-                    items.push_back(s_isAudioMode
-                        ? TR(L"Best Quality", L"Лучшее качество")
-                        : TR(L"Best with Audio", L"Лучшее со звуком"));
+                    items.push_back(s_isAudioMode ? AppText::BestAudioQuality : AppText::BestVideoQuality);
                 }
                 open_selector_popup(s_btnQuality, items, s_selectedQualityIdx);
             } else if (id == ID_BTN_BROWSE && code == BN_CLICKED) {
                 browse_folder();
             } else if (id == ID_BTN_OPEN_DIR && code == BN_CLICKED) {
-                std::wstring dir = trim_w(get_window_wstr(s_editDir));
+                std::wstring dir = trim_w(s_boxDir.text);
                 if (!dir.empty()) {
                     std::error_code ec;
                     fs::create_directories(dir, ec);
@@ -2314,8 +2944,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_META_DONE: {
             auto* res = reinterpret_cast<MetaResult*>(lParam);
             g_fetchingMeta = false;
-            EnableWindow(s_btnFetch, TRUE);
-            maybe_show_track_picker_and_apply(res);
+            g_fetchMetaProgress.store(0);
+            s_finishingFetchAnim = false;
+            s_smoothFetchPct = 0.0f;
+            KillTimer(hwnd, IDT_FETCH_PULSE);
+            sync_options_enabled_state();
+            if (res) {
+                if (!res->ok) {
+                    apply_fetched_metadata_to_ui(res);
+                    delete res;
+                } else {
+                    maybe_show_track_picker_and_apply(res);
+                }
+            }
             return 0;
         }
 
@@ -2337,7 +2978,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DESTROY: {
+            stop_fetch_pulse();
             KillTimer(hwnd, IDT_URL_ERROR_FADE);
+            KillTimer(hwnd, IDT_CARET_BLINK);
             DWORD pidToKill = 0;
             HANDLE hProcToKill = nullptr;
             {

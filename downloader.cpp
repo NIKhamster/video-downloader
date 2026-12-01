@@ -1,5 +1,5 @@
 #include "downloader.h"
-#include "lang_map.h"
+#include "localization.h"
 #include "ui.h"
 #include <wininet.h>
 #include <shlobj.h>
@@ -18,6 +18,7 @@
 namespace fs = std::filesystem;
 
 std::atomic<bool> g_fetchingMeta{false};
+std::atomic<int> g_fetchMetaProgress{0};
 std::mutex g_queueMutex;
 std::vector<QueueTask> g_tasks;
 
@@ -196,6 +197,12 @@ std::string run_process_capture_stdout(const std::wstring& cmdLine, DWORD* outEx
     DWORD bytesRead = 0;
     while (ReadFile(hRead, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
         output.append(buf, bytesRead);
+        if (g_fetchingMeta.load()) {
+            int cur = g_fetchMetaProgress.load();
+            if (cur < 55) {
+                g_fetchMetaProgress.store(std::min(55, cur + 3));
+            }
+        }
     }
     CloseHandle(hRead);
 
@@ -433,7 +440,7 @@ std::wstring detect_platform_from_metadata(const std::string& json) {
 
     ext = trim_w(ext);
     if (ext.empty() || to_lower_w(ext) == L"generic") {
-        return TR(L"Unknown", L"Неизвестно");
+        return AppText::UnknownPlatform;
     }
 
     for (wchar_t& c : ext) {
@@ -443,14 +450,6 @@ std::wstring detect_platform_from_metadata(const std::string& json) {
         ext[0] = static_cast<wchar_t>(std::towupper(ext[0]));
     }
     return ext;
-}
-
-std::wstring friendly_lang_name(const std::wstring& code) {
-#ifdef APP_LANG_RU
-    return lookup_language_display_name(code, true);
-#else
-    return lookup_language_display_name(code, false);
-#endif
 }
 
 bool is_plausible_lang_code(const std::wstring& low) {
@@ -515,13 +514,13 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
 
     TrackVariant autoVar;
     autoVar.code = L"";
-    autoVar.label = TR(L"Default / Auto", L"По умолчанию / Авто");
+    autoVar.label = AppText::DefaultAutoTrack;
     res.track_variants.push_back(std::move(autoVar));
 
     for (const auto& code : foundLangs) {
         TrackVariant tv;
         tv.code = code;
-        std::wstring pretty = friendly_lang_name(code);
+        std::wstring pretty = lookup_language_display_name(code);
         auto itNote = langNotes.find(code);
         if (itNote != langNotes.end() && !itNote->second.empty()) {
             tv.label = pretty.empty() ? itNote->second : (pretty + L" (" + itNote->second + L")");
@@ -639,7 +638,7 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
     }
 
     res.video_qualities.push_back(QualityOption{
-        TR(L"Best with Audio", L"Лучшее со звуком"),
+        AppText::BestVideoQuality,
         L"bv*+ba/b"
     });
     for (int h : heights) {
@@ -654,7 +653,7 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
     }
 
     res.audio_qualities.push_back(QualityOption{
-        TR(L"Best Quality", L"Лучшее качество"),
+        AppText::BestAudioQuality,
         L"ba/b"
     });
     for (int abr : abrs) {
@@ -669,10 +668,10 @@ std::wstring build_kind_label(bool isAudio,
                               const std::wstring& qStr,
                               const std::vector<std::wstring>& selectedLangs,
                               const std::wstring& langCode) {
-    std::wstring label = (isAudio ? TR(L"AUDIO", L"ЗВУК") : TR(L"VIDEO", L"ВИДЕО")) +
+    std::wstring label = std::wstring(isAudio ? AppText::KindAudio : AppText::KindVideo) +
                          std::wstring(L" · ") + fmtStr + L" · " + qStr;
     if (selectedLangs.size() > 1) {
-        label += L" · " + std::to_wstring(selectedLangs.size()) + TR(L" tracks", L" дор");
+        label += L" · " + std::to_wstring(selectedLangs.size()) + AppText::TracksCountSuffix;
     } else if (!langCode.empty()) {
         label += L" · " + to_lower_w(langCode);
     }
@@ -781,7 +780,7 @@ void run_single_download(QueueTask& task) {
         for (size_t i = 0; i < task.selectedLangs.size(); ++i) {
             std::wstring iso3 = to_iso639_2_lang(task.selectedLangs[i]);
             if (!iso3.empty()) {
-                std::wstring titleTag = friendly_lang_name(task.selectedLangs[i]);
+                std::wstring titleTag = lookup_language_display_name(task.selectedLangs[i]);
                 if (titleTag.empty()) {
                     titleTag = iso3;
                     for (wchar_t& c : titleTag) c = static_cast<wchar_t>(std::towupper(c));
@@ -821,7 +820,7 @@ void run_single_download(QueueTask& task) {
         for (auto& t : g_tasks) {
             if (t.id == task.id) {
                 t.state = TaskState::Downloading;
-                t.status = TR(L"Starting download", L"Запуск загрузки");
+                t.status = AppText::StartingStatus;
                 break;
             }
         }
@@ -838,7 +837,7 @@ void run_single_download(QueueTask& task) {
         for (auto& t : g_tasks) {
             if (t.id == task.id) {
                 t.state = TaskState::Error;
-                t.status = TR(L"Failed to create pipe", L"Ошибка создания канала вывода");
+                t.status = AppText::PipeErrorStatus;
             }
         }
         if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
@@ -865,7 +864,7 @@ void run_single_download(QueueTask& task) {
         for (auto& t : g_tasks) {
             if (t.id == task.id) {
                 t.state = TaskState::Error;
-                t.status = TR(L"Failed to start yt-dlp.exe", L"Не удалось запустить yt-dlp.exe");
+                t.status = AppText::YtdlpStartErrorStatus;
             }
         }
         if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
@@ -972,13 +971,13 @@ void run_single_download(QueueTask& task) {
             if (exitCode == 0 && fs::exists(outFile, ec)) {
                 t.state = TaskState::Done;
                 t.percent = 100;
-                t.status = TR(L"Done: ", L"Готово: ") + outFile.filename().wstring();
+                t.status = std::wstring(AppText::DoneStatusPrefix) + outFile.filename().wstring();
             } else {
                 t.state = TaskState::Error;
                 if (!lastErrorLine.empty()) {
                     t.status = utf8_to_wide(lastErrorLine);
                 } else {
-                    t.status = TR(L"Download failed", L"Ошибка загрузки");
+                    t.status = AppText::DownloadFailedStatus;
                 }
             }
             break;
@@ -1089,6 +1088,7 @@ void terminate_process_tree_by_pid(DWORD rootPid) {
 }
 
 void start_fetch_metadata(const std::wstring& url) {
+    g_fetchMetaProgress.store(5);
     g_fetchingMeta = true;
     std::thread([url]() {
         auto* res = new MetaResult();
@@ -1098,8 +1098,9 @@ void start_fetch_metadata(const std::wstring& url) {
         if (lowUrl.find(L"spotify.com") != std::wstring::npos || lowUrl.find(L"spotify:") == 0) {
             res->ok = false;
             res->platform = L"SOURCE: Spotify";
-            res->error_msg = TR(L"Spotify is not supported", L"Spotify не поддерживается");
+            res->error_msg = AppText::SpotifyUnsupported;
             parse_formats_and_qualities("", *res);
+            g_fetchMetaProgress.store(100);
             if (g_hwnd && IsWindow(g_hwnd)) {
                 PostMessageW(g_hwnd, WM_APP_META_DONE, 0, reinterpret_cast<LPARAM>(res));
             } else {
@@ -1109,42 +1110,50 @@ void start_fetch_metadata(const std::wstring& url) {
             return;
         }
 
+        g_fetchMetaProgress.store(12);
         std::wstring toolsDir = ensure_tools_extracted();
         fs::path ytdlpExe = fs::path(toolsDir) / L"yt-dlp.exe";
 
+        g_fetchMetaProgress.store(20);
         std::wstring cmd = quote_arg(ytdlpExe.wstring()) +
                            L" --no-playlist --no-warnings -J " + quote_arg(url);
 
         DWORD exitCode = 1;
         std::string json = run_process_capture_stdout(cmd, &exitCode);
+        g_fetchMetaProgress.store(65);
 
         if (exitCode == 0 && !json.empty()) {
             res->ok = true;
-            res->platform = TR(L"SOURCE: ", L"ИСТОЧНИК: ") + detect_platform_from_metadata(json);
+            res->platform = std::wstring(AppText::SourcePrefix) + detect_platform_from_metadata(json);
 
             res->title = extract_json_wstring(json, "title");
             res->uploader = extract_json_wstring(json, "uploader");
             if (res->uploader.empty()) res->uploader = extract_json_wstring(json, "channel");
             long long durSec = extract_json_ll(json, "duration");
             res->duration = format_duration_sec(durSec);
+            g_fetchMetaProgress.store(75);
 
             std::wstring thumbUrl = extract_json_wstring(json, "thumbnail");
             if (!thumbUrl.empty()) {
                 res->thumb_bytes = download_url_bytes(thumbUrl);
             }
+            g_fetchMetaProgress.store(86);
             if (res->thumb_bytes.empty()) {
                 res->thumb_bytes = fetch_thumbnail_via_ytdlp(url);
             }
+            g_fetchMetaProgress.store(92);
 
             collect_track_variants(json, *res);
             parse_formats_and_qualities(json, *res);
+            g_fetchMetaProgress.store(100);
         } else {
             res->ok = false;
-            res->platform = TR(L"SOURCE: -", L"ИСТОЧНИК: -");
+            res->platform = AppText::DefaultSource;
             std::wstring errLine = trim_w(utf8_to_wide(json));
             if (errLine.size() > 160) errLine = errLine.substr(errLine.size() - 160);
             res->error_msg = errLine;
             parse_formats_and_qualities("", *res);
+            g_fetchMetaProgress.store(100);
         }
 
         if (g_hwnd && IsWindow(g_hwnd)) {
@@ -1202,11 +1211,11 @@ void enqueue_download_task(const std::wstring& url,
     }
 
     std::wstring qStr = isAudio
-        ? ((qualityIdx >= 0 && qualityIdx < static_cast<int>(audioQuals.size())) ? audioQuals[qualityIdx].label : TR(L"Best", L"Лучшее"))
-        : ((qualityIdx >= 0 && qualityIdx < static_cast<int>(videoQuals.size())) ? videoQuals[qualityIdx].label : TR(L"Best", L"Лучшее"));
+        ? ((qualityIdx >= 0 && qualityIdx < static_cast<int>(audioQuals.size())) ? audioQuals[qualityIdx].label : AppText::BestShort)
+        : ((qualityIdx >= 0 && qualityIdx < static_cast<int>(videoQuals.size())) ? videoQuals[qualityIdx].label : AppText::BestShort);
 
     t.kindLabel = build_kind_label(isAudio, fmtStr, qStr, selectedLangs, langCode);
-    t.status = TR(L"Queued", L"В очереди");
+    t.status = AppText::QueuedStatus;
     t.percent = 0;
     t.state = TaskState::Queued;
 
@@ -1253,8 +1262,8 @@ void update_queued_task_tracks(int taskId, const std::vector<std::wstring>& newL
                 }
 
                 std::wstring qStr = t.isAudio
-                    ? ((t.qualityIdx >= 0 && t.qualityIdx < static_cast<int>(t.audioQualities.size())) ? t.audioQualities[t.qualityIdx].label : TR(L"Best", L"Лучшее"))
-                    : ((t.qualityIdx >= 0 && t.qualityIdx < static_cast<int>(t.videoQualities.size())) ? t.videoQualities[t.qualityIdx].label : TR(L"Best", L"Лучшее"));
+                    ? ((t.qualityIdx >= 0 && t.qualityIdx < static_cast<int>(t.audioQualities.size())) ? t.audioQualities[t.qualityIdx].label : AppText::BestShort)
+                    : ((t.qualityIdx >= 0 && t.qualityIdx < static_cast<int>(t.videoQualities.size())) ? t.videoQualities[t.qualityIdx].label : AppText::BestShort);
 
                 t.kindLabel = build_kind_label(t.isAudio, fmtStr, qStr, t.selectedLangs, t.langCode);
                 break;

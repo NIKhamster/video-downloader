@@ -9,7 +9,7 @@ Minimalist dark-themed video and audio downloader built with C++17, Win32, and G
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-181A1F?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-76B900?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v1.2-76B900?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v1.3-76B900?style=flat-square)
 
 ## Preview
 ![Main Window](assets/screenshot.png)
