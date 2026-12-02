@@ -678,6 +678,20 @@ std::wstring build_kind_label(bool isAudio,
     return label;
 }
 
+bool move_or_copy_file(const fs::path& src, const fs::path& dst) {
+    std::error_code ec;
+    fs::rename(src, dst, ec);
+    if (!ec && fs::exists(dst, ec)) return true;
+
+    ec.clear();
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    if (!ec && fs::exists(dst, ec)) {
+        fs::remove(src, ec);
+        return true;
+    }
+    return false;
+}
+
 void run_single_download(QueueTask& task) {
     std::wstring toolsDir = ensure_tools_extracted();
     fs::path ytdlpExe = fs::path(toolsDir) / L"yt-dlp.exe";
@@ -705,11 +719,18 @@ void run_single_download(QueueTask& task) {
         if (ext.empty()) ext = L"mp4";
     }
 
-    fs::path outFile = fs::path(task.saveDir) / (baseTitle + L"." + ext);
-    int suffix = 1;
-    while (fs::exists(outFile, ec)) {
-        outFile = fs::path(task.saveDir) / (baseTitle + L" (" + std::to_wstring(suffix++) + L")." + ext);
+    wchar_t tempRootBuf[MAX_PATH]{};
+    fs::path workDir;
+    if (GetTempPathW(MAX_PATH, tempRootBuf) > 0) {
+        workDir = fs::path(tempRootBuf) /
+                  (L"vd_dl_" + std::to_wstring(task.id) + L"_" + std::to_wstring(GetTickCount64()));
+    } else {
+        workDir = fs::path(toolsDir) / (L"vd_dl_" + std::to_wstring(task.id));
     }
+    fs::remove_all(workDir, ec);
+    fs::create_directories(workDir, ec);
+
+    fs::path tempOutFile = workDir / (baseTitle + L"." + ext);
 
     std::wstring qSel;
     if (task.isAudio) {
@@ -744,7 +765,7 @@ void run_single_download(QueueTask& task) {
         if (!multiAudio.empty()) {
             finalFormatSel = vPart + multiAudio + L"/" + qSel;
         }
-    } else {
+    } else if (!task.langCode.empty()) {
         std::wstring lc = to_lower_w(trim_w(task.langCode));
         std::wstring baseLang = lc;
         size_t sepPos = baseLang.find_first_of(L"-_");
@@ -768,7 +789,7 @@ void run_single_download(QueueTask& task) {
 
     std::wstringstream cmd;
     cmd << quote_arg(ytdlpExe.wstring())
-        << L" --no-playlist --newline --no-warnings --retries 3 --fragment-retries 3";
+        << L" --no-playlist --newline --no-warnings --no-keep-video --no-keep-fragments --retries 3 --fragment-retries 3";
 
     if (fs::exists(ffmpegExe, ec)) {
         cmd << L" --ffmpeg-location " << quote_arg(ffmpegExe.parent_path().wstring());
@@ -803,15 +824,12 @@ void run_single_download(QueueTask& task) {
     if (task.isAudio) {
         cmd << L" -f " << quote_arg(finalFormatSel)
             << L" -x --audio-format " << quote_arg(ext)
-            << L" -o " << quote_arg(outFile.wstring())
+            << L" -o " << quote_arg(tempOutFile.wstring())
             << L" " << quote_arg(task.url);
     } else {
         cmd << L" -f " << quote_arg(finalFormatSel)
-            << L" --merge-output-format " << quote_arg(ext);
-        if (!multiTrack && to_lower_w(ext) == L"mp4") {
-            cmd << L" --postprocessor-args " << quote_arg(L"ffmpeg:-c:a aac -b:a 192k");
-        }
-        cmd << L" -o " << quote_arg(outFile.wstring())
+            << L" --merge-output-format " << quote_arg(ext)
+            << L" -o " << quote_arg(tempOutFile.wstring())
             << L" " << quote_arg(task.url);
     }
 
@@ -833,6 +851,7 @@ void run_single_download(QueueTask& task) {
 
     HANDLE hRead = nullptr, hWrite = nullptr;
     if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        fs::remove_all(workDir, ec);
         std::lock_guard<std::mutex> lk(g_queueMutex);
         for (auto& t : g_tasks) {
             if (t.id == task.id) {
@@ -855,11 +874,12 @@ void run_single_download(QueueTask& task) {
     PROCESS_INFORMATION pi{};
     std::wstring cmdStr = cmd.str();
     BOOL created = CreateProcessW(nullptr, cmdStr.data(), nullptr, nullptr, TRUE,
-                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                                  CREATE_NO_WINDOW, nullptr, workDir.c_str(), &si, &pi);
     CloseHandle(hWrite);
 
     if (!created) {
         CloseHandle(hRead);
+        fs::remove_all(workDir, ec);
         std::lock_guard<std::mutex> lk(g_queueMutex);
         for (auto& t : g_tasks) {
             if (t.id == task.id) {
@@ -965,13 +985,52 @@ void run_single_download(QueueTask& task) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
+    fs::path producedFile;
+    if (exitCode == 0) {
+        if (fs::exists(tempOutFile, ec) && fs::file_size(tempOutFile, ec) > 0) {
+            producedFile = tempOutFile;
+        } else {
+            uintmax_t bestSize = 0;
+            for (const auto& entry : fs::directory_iterator(workDir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::wstring fn = to_lower_w(entry.path().filename().wstring());
+                if (fn.find(L".part") != std::wstring::npos ||
+                    fn.find(L".ytdl") != std::wstring::npos ||
+                    fn.find(L".temp") != std::wstring::npos) {
+                    continue;
+                }
+                uintmax_t sz = fs::file_size(entry.path(), ec);
+                if (!ec && sz > bestSize) {
+                    bestSize = sz;
+                    producedFile = entry.path();
+                }
+            }
+        }
+    }
+
+    fs::path finalOutFile;
+    bool movedOk = false;
+    if (!producedFile.empty()) {
+        std::wstring finalExt = producedFile.extension().wstring();
+        if (finalExt.empty()) finalExt = L"." + ext;
+
+        finalOutFile = fs::path(task.saveDir) / (baseTitle + finalExt);
+        int suffix = 1;
+        while (fs::exists(finalOutFile, ec)) {
+            finalOutFile = fs::path(task.saveDir) / (baseTitle + L" (" + std::to_wstring(suffix++) + L")" + finalExt);
+        }
+        movedOk = move_or_copy_file(producedFile, finalOutFile);
+    }
+
+    fs::remove_all(workDir, ec);
+
     std::lock_guard<std::mutex> lk(g_queueMutex);
     for (auto& t : g_tasks) {
         if (t.id == task.id) {
-            if (exitCode == 0 && fs::exists(outFile, ec)) {
+            if (movedOk && fs::exists(finalOutFile, ec)) {
                 t.state = TaskState::Done;
                 t.percent = 100;
-                t.status = std::wstring(AppText::DoneStatusPrefix) + outFile.filename().wstring();
+                t.status = std::wstring(AppText::DoneStatusPrefix) + finalOutFile.filename().wstring();
             } else {
                 t.state = TaskState::Error;
                 if (!lastErrorLine.empty()) {
@@ -1011,7 +1070,7 @@ void worker_loop() {
     s_workerRunning = false;
 }
 
-} // namespace
+}
 
 std::wstring trim_w(const std::wstring& s) {
     size_t b = 0;
