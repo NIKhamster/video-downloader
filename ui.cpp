@@ -41,6 +41,7 @@ constexpr UINT_PTR IDT_CARET_BLINK = 79;
 struct TrackPickerState {
     std::wstring title;
     std::wstring fullTitle;
+    bool audioMode = false;
     std::vector<TrackVariant> variants;
     std::set<std::wstring> checkedCodes;
     int focusIdx = 0;
@@ -128,8 +129,8 @@ std::wstring s_lastFetchedUploader;
 std::wstring s_lastFetchedDuration;
 std::vector<BYTE> s_lastFetchedThumb;
 
-std::vector<std::wstring> s_videoFormats;
-std::vector<std::wstring> s_audioFormats;
+std::vector<std::wstring> s_videoFormats = {L"mp4", L"mkv", L"webm"};
+std::vector<std::wstring> s_audioFormats = {L"mp3", L"wav", L"ogg", L"m4a"};
 std::vector<QualityOption> s_videoQualities;
 std::vector<QualityOption> s_audioQualities;
 
@@ -210,14 +211,17 @@ Gdiplus::RectF child_window_rect_f(HWND parent, HWND child) {
     );
 }
 
-float measure_text_width(Gdiplus::Graphics& g, const Gdiplus::Font& font, const std::wstring& sub) {
-    if (sub.empty()) return 0.0f;
-    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+void configure_textbox_format(Gdiplus::StringFormat& fmt) {
     fmt.SetAlignment(Gdiplus::StringAlignmentNear);
     fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     fmt.SetTrimming(Gdiplus::StringTrimmingNone);
     fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+}
 
+float measure_text_width(Gdiplus::Graphics& g, const Gdiplus::Font& font, const std::wstring& sub) {
+    if (sub.empty()) return 0.0f;
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    configure_textbox_format(fmt);
     Gdiplus::RectF box(0.0f, 0.0f, 100000.0f, 100.0f);
     Gdiplus::RectF meas{};
     if (g.MeasureString(sub.c_str(), static_cast<INT>(sub.size()), &font, box, &fmt, &meas) == Gdiplus::Ok) {
@@ -226,18 +230,39 @@ float measure_text_width(Gdiplus::Graphics& g, const Gdiplus::Font& font, const 
     return 0.0f;
 }
 
+float caret_offset_in_box(Gdiplus::Graphics& g, const Gdiplus::Font& font,
+                          const Gdiplus::RectF& layoutBox, const std::wstring& text, size_t pos) {
+    size_t clampedPos = std::min(pos, text.size());
+    if (text.empty() || clampedPos == 0) return 0.0f;
+
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    configure_textbox_format(fmt);
+    Gdiplus::CharacterRange range(0, static_cast<INT>(clampedPos));
+    fmt.SetMeasurableCharacterRanges(1, &range);
+
+    Gdiplus::Region region;
+    if (g.MeasureCharacterRanges(text.c_str(), static_cast<INT>(text.size()), &font, layoutBox, &fmt, 1, &region) == Gdiplus::Ok) {
+        Gdiplus::RectF rBound{};
+        if (region.GetBounds(&rBound, &g) == Gdiplus::Ok && rBound.Width > 0.0f) {
+            return rBound.GetRight() - layoutBox.X;
+        }
+    }
+    return measure_text_width(g, font, text.substr(0, clampedPos));
+}
+
 size_t hit_test_textbox_index(Gdiplus::Graphics& g, const Gdiplus::Font& font,
                               const Gdiplus::RectF& box, const GdiTextBox& tb, float clientX) {
     float padX = sf(8.0f);
     float targetRelX = (clientX - (box.X + padX)) + tb.scrollX;
     if (targetRelX <= 0.0f || tb.text.empty()) return 0;
 
-    float prevW = 0.0f;
+    Gdiplus::RectF layoutBox(box.X + padX, box.Y, 100000.0f, box.Height);
+    float prevX = 0.0f;
     for (size_t i = 1; i <= tb.text.size(); ++i) {
-        float w = measure_text_width(g, font, tb.text.substr(0, i));
-        float mid = (prevW + w) * 0.5f;
+        float curX = caret_offset_in_box(g, font, layoutBox, tb.text, i);
+        float mid = (prevX + curX) * 0.5f;
         if (targetRelX <= mid) return i - 1;
-        prevW = w;
+        prevX = curX;
     }
     return tb.text.size();
 }
@@ -246,14 +271,15 @@ void ensure_caret_visible(Gdiplus::Graphics& g, const Gdiplus::Font& font,
                           const Gdiplus::RectF& box, GdiTextBox& tb) {
     float padX = sf(8.0f);
     float innerW = std::max(8.0f, box.Width - padX * 2.0f);
-    float caretRelX = measure_text_width(g, font, tb.text.substr(0, std::min(tb.caretPos, tb.text.size())));
+    Gdiplus::RectF layoutBox(box.X + padX, box.Y, 100000.0f, box.Height);
+    float caretRelX = caret_offset_in_box(g, font, layoutBox, tb.text, tb.caretPos);
 
-    if (caretRelX - tb.scrollX > innerW - sf(2.0f)) {
-        tb.scrollX = caretRelX - (innerW - sf(2.0f));
+    if (caretRelX - tb.scrollX > innerW) {
+        tb.scrollX = caretRelX - innerW;
     } else if (caretRelX - tb.scrollX < 0.0f) {
         tb.scrollX = caretRelX;
     }
-    float totalW = measure_text_width(g, font, tb.text);
+    float totalW = tb.text.empty() ? 0.0f : caret_offset_in_box(g, font, layoutBox, tb.text, tb.text.size());
     float maxScroll = std::max(0.0f, totalW - innerW);
     tb.scrollX = std::clamp(tb.scrollX, 0.0f, maxScroll);
 }
@@ -408,10 +434,9 @@ void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
     g.SetClip(clipR);
 
     Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-    fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    fmt.SetTrimming(Gdiplus::StringTrimmingNone);
-    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
+    configure_textbox_format(fmt);
+    float baseX = x + padX - tb.scrollX;
+    Gdiplus::RectF textLayout(baseX, y, 100000.0f, h);
 
     if (tb.text.empty()) {
         if (!tb.placeholder.empty()) {
@@ -423,11 +448,10 @@ void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
     } else {
         size_t a = std::min(tb.caretPos, tb.selAnchor);
         size_t b = std::max(tb.caretPos, tb.selAnchor);
-        float textW = measure_text_width(g, fTxt, tb.text);
 
         if (b > a) {
-            float x0 = (x + padX - tb.scrollX) + measure_text_width(g, fTxt, tb.text.substr(0, a));
-            float x1 = (x + padX - tb.scrollX) + measure_text_width(g, fTxt, tb.text.substr(0, b));
+            float x0 = baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, a);
+            float x1 = baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, b);
             float selH = sf(16.0f);
             float selY = y + (h - selH) * 0.5f;
             Gdiplus::SolidBrush brSel(UiColor::Accent());
@@ -435,28 +459,31 @@ void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
         }
 
         Gdiplus::SolidBrush brTxt(UiColor::TextMain());
-        g.DrawString(tb.text.c_str(), static_cast<INT>(tb.text.size()), &fTxt,
-                     Gdiplus::RectF(x + padX - tb.scrollX, y, std::max(20.0f, textW + sf(12.0f)), h),
-                     &fmt, &brTxt);
+        g.DrawString(tb.text.c_str(), static_cast<INT>(tb.text.size()), &fTxt, textLayout, &fmt, &brTxt);
 
         if (b > a) {
             std::wstring selStr = tb.text.substr(a, b - a);
-            float x0 = (x + padX - tb.scrollX) + measure_text_width(g, fTxt, tb.text.substr(0, a));
-            float selW = std::max(1.0f, measure_text_width(g, fTxt, selStr));
+            float x0 = baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, a);
+            float x1 = baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, b);
+            Gdiplus::StringFormat clipSelFmt(Gdiplus::StringFormat::GenericTypographic());
+            configure_textbox_format(clipSelFmt);
+            Gdiplus::RectF selClip(x0, y, std::max(1.0f, x1 - x0), h);
+            g.SetClip(selClip);
             Gdiplus::SolidBrush brSelTxt(UiColor::DarkInk());
             g.DrawString(selStr.c_str(), static_cast<INT>(selStr.size()), &fTxt,
-                         Gdiplus::RectF(x0, y, selW + sf(8.0f), h),
-                         &fmt, &brSelTxt);
+                         Gdiplus::RectF(x0, y, std::max(20.0f, (x1 - x0) + sf(8.0f)), h),
+                         &clipSelFmt, &brSelTxt);
+            g.SetClip(clipR);
         }
     }
 
     if (tb.focused && tb.caretPos == tb.selAnchor && s_caretVisible) {
-        float caretOff = measure_text_width(g, fTxt, tb.text.substr(0, std::min(tb.caretPos, tb.text.size())));
-        float cx = (x + padX - tb.scrollX) + caretOff;
+        float caretOff = caret_offset_in_box(g, fTxt, textLayout, tb.text, tb.caretPos);
+        float cx = std::floor(baseX + caretOff);
         float ch = sf(14.0f);
-        float cy = y + (h - ch) * 0.5f;
+        float cy = std::floor(y + (h - ch) * 0.5f);
         Gdiplus::SolidBrush brCaret(UiColor::TextMain());
-        g.FillRectangle(&brCaret, cx, cy, sf(1.5f), ch);
+        g.FillRectangle(&brCaret, cx, cy, sf(1.2f), ch);
     }
 
     g.ResetClip();
@@ -467,13 +494,21 @@ void draw_preview_smooth(Gdiplus::Graphics& g, Gdiplus::Image* img, const Gdiplu
     if (!img || img->GetLastStatus() != Gdiplus::Ok) return;
     UINT iw = img->GetWidth();
     UINT ih = img->GetHeight();
-    if (iw == 0 || ih == 0 || slot.Width <= 1.0f || slot.Height <= 1.0f) return;
+    if (iw == 0 || ih == 0 || slot.Width <= 2.0f || slot.Height <= 2.0f) return;
 
-    float scale = std::min(slot.Width / static_cast<float>(iw), slot.Height / static_cast<float>(ih));
+    float inset = sf(1.5f);
+    Gdiplus::RectF innerSlot(
+        slot.X + inset,
+        slot.Y + inset,
+        std::max(1.0f, slot.Width - inset * 2.0f),
+        std::max(1.0f, slot.Height - inset * 2.0f)
+    );
+
+    float scale = std::min(innerSlot.Width / static_cast<float>(iw), innerSlot.Height / static_cast<float>(ih));
     float dw = static_cast<float>(iw) * scale;
     float dh = static_cast<float>(ih) * scale;
-    float dx = slot.X + (slot.Width - dw) * 0.5f;
-    float dy = slot.Y + (slot.Height - dh) * 0.5f;
+    float dx = innerSlot.X + (innerSlot.Width - dw) * 0.5f;
+    float dy = innerSlot.Y + (innerSlot.Height - dh) * 0.5f;
 
     float clampedA = std::clamp(alpha, 0.0f, 1.0f);
     Gdiplus::ColorMatrix cm = {
@@ -601,48 +636,46 @@ void stop_fetch_pulse() {
     }
 }
 
-bool is_multi_track_locked_to_mkv() {
-    return (!s_isAudioMode && s_selectedLangs.size() > 1);
+bool is_multi_track_mode() {
+    return (s_selectedLangs.size() > 1);
 }
 
-int find_mkv_format_index() {
-    for (size_t i = 0; i < s_videoFormats.size(); ++i) {
-        std::wstring low = s_videoFormats[i];
+int find_format_index_case_insensitive(const std::vector<std::wstring>& fmtList, const std::wstring& targetExt) {
+    std::wstring want = targetExt;
+    for (wchar_t& c : want) c = static_cast<wchar_t>(std::towlower(c));
+    for (size_t i = 0; i < fmtList.size(); ++i) {
+        std::wstring low = fmtList[i];
         for (wchar_t& c : low) c = static_cast<wchar_t>(std::towlower(c));
-        if (low == L"mkv") return static_cast<int>(i);
+        if (low == want) return static_cast<int>(i);
     }
     return -1;
+}
+
+std::wstring lookup_track_label_by_code(const std::wstring& code) {
+    for (const auto& tv : s_trackVariants) {
+        if (!tv.code.empty() && tv.code == code) {
+            return flatten_single_line(tv.label);
+        }
+    }
+    return flatten_single_line(code);
 }
 
 std::wstring build_selected_tracks_tooltip() {
     if (s_selectedLangs.empty()) {
         if (!s_selectedLangCode.empty()) {
-            return std::wstring(AppText::SelectedTrackTipPrefix) + s_selectedLangCode;
+            return std::wstring(AppText::SelectedTrackTipPrefix) + lookup_track_label_by_code(s_selectedLangCode);
         }
         return AppText::SelectedDefaultAuto;
     }
     if (s_selectedLangs.size() == 1) {
-        return std::wstring(AppText::SelectedTrackTipPrefix) + s_selectedLangs.front();
+        return std::wstring(AppText::SelectedTrackTipPrefix) + lookup_track_label_by_code(s_selectedLangs.front());
     }
     std::wstring joined;
     for (size_t i = 0; i < s_selectedLangs.size(); ++i) {
         if (i > 0) joined += L", ";
-        joined += s_selectedLangs[i];
+        joined += lookup_track_label_by_code(s_selectedLangs[i]);
     }
     return std::wstring(AppText::SelectedTracksTipPrefix) + joined;
-}
-
-void register_tracks_tooltip_zone(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd) || !s_btnTracks || !IsWindow(s_btnTracks)) return;
-    if (!s_metaLoaded || s_trackVariants.size() <= 1 || !IsWindowVisible(s_btnTracks)) return;
-    Gdiplus::RectF tf = child_window_rect_f(hwnd, s_btnTracks);
-    RECT rcClient{
-        static_cast<LONG>(tf.X),
-        static_cast<LONG>(tf.Y),
-        static_cast<LONG>(tf.GetRight()),
-        static_cast<LONG>(tf.GetBottom())
-    };
-    s_tips.register_zone(ID_BTN_TRACKS, rcClient, build_selected_tracks_tooltip(), true);
 }
 
 void center_window(HWND hwnd, HWND owner) {
@@ -700,6 +733,19 @@ bool is_text_clipped(Gdiplus::Graphics& g, const std::wstring& text,
     return measured.Height > box.Height + 1.0f;
 }
 
+void register_tracks_tooltip_zone(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !s_btnTracks || !IsWindow(s_btnTracks)) return;
+    if (!s_metaLoaded || s_trackVariants.size() <= 1 || !IsWindowVisible(s_btnTracks)) return;
+    Gdiplus::RectF tf = child_window_rect_f(hwnd, s_btnTracks);
+    RECT rcClient{
+        static_cast<LONG>(tf.X),
+        static_cast<LONG>(tf.Y),
+        static_cast<LONG>(tf.GetRight()),
+        static_cast<LONG>(tf.GetBottom())
+    };
+    s_tips.register_zone(ID_BTN_TRACKS, rcClient, build_selected_tracks_tooltip(), true);
+}
+
 void clear_preview_image() {
     if (s_previewImg) {
         delete s_previewImg;
@@ -713,10 +759,16 @@ void clear_preview_image() {
 }
 
 void update_selector_labels() {
-    if (is_multi_track_locked_to_mkv()) {
-        int mkvIdx = find_mkv_format_index();
-        if (mkvIdx >= 0) s_selectedFormatIdx = mkvIdx;
-        SetWindowTextW(s_btnFormat, L"mkv");
+    if (is_multi_track_mode()) {
+        if (s_isAudioMode) {
+            int m4aIdx = find_format_index_case_insensitive(s_audioFormats, L"m4a");
+            if (m4aIdx >= 0) s_selectedFormatIdx = m4aIdx;
+            SetWindowTextW(s_btnFormat, L"m4a");
+        } else {
+            int mkvIdx = find_format_index_case_insensitive(s_videoFormats, L"mkv");
+            if (mkvIdx >= 0) s_selectedFormatIdx = mkvIdx;
+            SetWindowTextW(s_btnFormat, L"mkv");
+        }
     } else {
         const auto& fmtList = s_isAudioMode ? s_audioFormats : s_videoFormats;
         if (fmtList.empty()) {
@@ -778,7 +830,8 @@ void layout_mode_row(HWND hwnd, BOOL showTracks) {
 
 void sync_options_enabled_state() {
     BOOL allowOptions = (s_metaLoaded && !g_fetchingMeta.load() && !s_finishingFetchAnim) ? TRUE : FALSE;
-    BOOL allowFormat = (allowOptions && !is_multi_track_locked_to_mkv()) ? TRUE : FALSE;
+    BOOL multiTrack = is_multi_track_mode();
+    BOOL allowFormat = (allowOptions && !multiTrack) ? TRUE : FALSE;
     BOOL showTracks = (allowOptions && s_trackVariants.size() > 1) ? TRUE : FALSE;
 
     EnableWindow(s_radioAudio, allowOptions);
@@ -808,6 +861,16 @@ void populate_mode_options(bool isAudio) {
     s_selectedFormatIdx = 0;
     s_selectedQualityIdx = 0;
 
+    if (is_multi_track_mode()) {
+        if (s_isAudioMode) {
+            int m4aIdx = find_format_index_case_insensitive(s_audioFormats, L"m4a");
+            if (m4aIdx >= 0) s_selectedFormatIdx = m4aIdx;
+        } else {
+            int mkvIdx = find_format_index_case_insensitive(s_videoFormats, L"mkv");
+            if (mkvIdx >= 0) s_selectedFormatIdx = mkvIdx;
+        }
+    }
+
     update_selector_labels();
     sync_options_enabled_state();
 }
@@ -824,8 +887,8 @@ void reset_right_panel_to_start() {
     s_lastFetchedTitle.clear();
     s_lastFetchedUploader.clear();
     s_lastFetchedDuration.clear();
-    s_videoFormats.clear();
-    s_audioFormats.clear();
+    s_videoFormats = {L"mp4", L"mkv", L"webm"};
+    s_audioFormats = {L"mp3", L"wav", L"ogg", L"m4a"};
     s_videoQualities.clear();
     s_audioQualities.clear();
     s_selectedLangCode.clear();
@@ -845,9 +908,14 @@ void reset_right_panel_to_start() {
 void apply_tracks_selection_to_ui(const std::vector<std::wstring>& chosenCodes) {
     s_selectedLangs = chosenCodes;
     s_selectedLangCode = chosenCodes.empty() ? L"" : chosenCodes.front();
-    if (is_multi_track_locked_to_mkv()) {
-        int mkvIdx = find_mkv_format_index();
-        if (mkvIdx >= 0) s_selectedFormatIdx = mkvIdx;
+    if (is_multi_track_mode()) {
+        if (s_isAudioMode) {
+            int m4aIdx = find_format_index_case_insensitive(s_audioFormats, L"m4a");
+            if (m4aIdx >= 0) s_selectedFormatIdx = m4aIdx;
+        } else {
+            int mkvIdx = find_format_index_case_insensitive(s_videoFormats, L"mkv");
+            if (mkvIdx >= 0) s_selectedFormatIdx = mkvIdx;
+        }
     }
     update_selector_labels();
     sync_options_enabled_state();
@@ -855,6 +923,7 @@ void apply_tracks_selection_to_ui(const std::vector<std::wstring>& chosenCodes) 
 
 std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                                                    const std::wstring& title,
+                                                   bool audioMode,
                                                    const std::vector<TrackVariant>& variants,
                                                    const std::vector<std::wstring>& initialCodes) {
     if (variants.size() <= 1) return initialCodes;
@@ -893,9 +962,7 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                         TrackMouseEvent(&tme);
 
                         POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-                        POINT scrPt = pt;
-                        ClientToScreen(hwnd, &scrPt);
-                        st->pickerTips.update_hover(scrPt);
+                        st->pickerTips.update_hover(pt);
 
                         if (st->draggingSlider && st->hasSlider && st->maxOffset > 0.0f) {
                             int my = static_cast<short>(HIWORD(lParam));
@@ -1021,6 +1088,7 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
 
                     Gdiplus::SolidBrush brText(UiColor::TextMain());
                     Gdiplus::SolidBrush brAccent(UiColor::Accent());
+                    Gdiplus::SolidBrush brErr(UiColor::ErrorRed());
 
                     Gdiplus::StringFormat singleLine;
                     singleLine.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
@@ -1040,26 +1108,29 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                         Gdiplus::RectF tBox(ix, y, iw, sf(20.0f));
                         st->titleClipped = is_text_clipped(g, uiTitle, fItemBold, tBox, singleLine);
                         g.DrawString(uiTitle.c_str(), -1, &fItemBold, tBox, &singleLine, &brText);
-                        POINT tTl{static_cast<LONG>(tBox.X), static_cast<LONG>(tBox.Y)};
-                        POINT tBr{static_cast<LONG>(tBox.GetRight()), static_cast<LONG>(tBox.GetBottom())};
-                        ClientToScreen(hwnd, &tTl);
-                        ClientToScreen(hwnd, &tBr);
-                        st->titleRect = RECT{tTl.x, tTl.y, tBr.x, tBr.y};
+                        st->titleRect = RECT{
+                            static_cast<LONG>(tBox.X),
+                            static_cast<LONG>(tBox.Y),
+                            static_cast<LONG>(tBox.GetRight()),
+                            static_cast<LONG>(tBox.GetBottom())
+                        };
                         std::wstring tipStr = st->fullTitle.empty() ? uiTitle : flatten_single_line(st->fullTitle);
-                        st->pickerTips.register_zone(9001, st->titleRect, tipStr, true);
+                        st->pickerTips.register_zone(9001, st->titleRect, tipStr, st->titleClipped);
                         y += sf(20.0f);
 
+                        Gdiplus::SolidBrush* pInfoBrush = &brAccent;
                         std::wstring infoLine;
                         if (st->checkedCodes.size() >= 2) {
                             infoLine = std::wstring(AppText::SelectedPrefix) + std::to_wstring(st->checkedCodes.size()) +
-                                       AppText::MultiMkvSuffix;
+                                       L" tracks -> MKV (video) / M4A (audio)";
+                            pInfoBrush = &brErr;
                         } else if (st->checkedCodes.size() == 1) {
                             infoLine = std::wstring(AppText::SelectedPrefix) + *st->checkedCodes.begin();
                         } else {
                             infoLine = AppText::SelectedDefaultAuto;
                         }
                         g.DrawString(infoLine.c_str(), -1, &fMeta,
-                                     Gdiplus::RectF(ix, y, iw, sf(18.0f)), &singleLine, &brAccent);
+                                     Gdiplus::RectF(ix, y, iw, sf(18.0f)), &singleLine, pInfoBrush);
                         y += sf(24.0f);
 
                         int total = static_cast<int>(st->variants.size());
@@ -1130,11 +1201,12 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                                          isChecked ? &fItemBold : &fItem,
                                          lblBox, &singleLine, isChecked ? &brAccent : &brText);
 
-                            POINT lTl{static_cast<LONG>(lblBox.X), static_cast<LONG>(std::max(listTop, lblBox.Y))};
-                            POINT lBr{static_cast<LONG>(lblBox.GetRight()), static_cast<LONG>(std::min(listBottom, lblBox.GetBottom()))};
-                            ClientToScreen(hwnd, &lTl);
-                            ClientToScreen(hwnd, &lBr);
-                            RECT rowHit{lTl.x, lTl.y, lBr.x, lBr.y};
+                            RECT rowHit{
+                                static_cast<LONG>(lblBox.X),
+                                static_cast<LONG>(std::max(listTop, lblBox.Y)),
+                                static_cast<LONG>(lblBox.GetRight()),
+                                static_cast<LONG>(std::min(listBottom, lblBox.GetBottom()))
+                            };
                             st->pickerTips.register_zone(9100 + idx, rowHit, uiLbl, lblClipped);
 
                             st->itemRects[st->itemCount] = RECT{
@@ -1220,6 +1292,7 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
     TrackPickerState state{};
     state.title = title;
     state.fullTitle = title;
+    state.audioMode = audioMode;
     state.variants = variants;
     for (const auto& c : initialCodes) {
         if (!c.empty()) state.checkedCodes.insert(c);
@@ -1329,7 +1402,7 @@ void maybe_show_track_picker_and_apply(MetaResult* res) {
     }
 
     std::wstring title = res->title.empty() ? AppText::UntitledVideo : res->title;
-    std::vector<std::wstring> chosen = show_track_picker_dialog(g_hwnd, title, res->track_variants, {});
+    std::vector<std::wstring> chosen = show_track_picker_dialog(g_hwnd, title, s_isAudioMode, res->track_variants, {});
     apply_fetched_metadata_to_ui(res);
     apply_tracks_selection_to_ui(chosen);
     delete res;
@@ -1461,6 +1534,7 @@ void trigger_fetch_metadata() {
     s_selectedLangCode.clear();
     s_selectedLangs.clear();
     s_trackVariants.clear();
+    s_boxUrl.selAnchor = s_boxUrl.caretPos;
     sync_options_enabled_state();
 
     s_metaPlatform = AppText::FetchingSource;
@@ -1468,7 +1542,10 @@ void trigger_fetch_metadata() {
     s_metaAuthor = AppText::FetchingSubtitle;
     s_metaDuration = L"-";
     start_fetch_pulse();
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        SetFocus(g_hwnd);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
 
     start_fetch_metadata(url);
 }
@@ -1488,10 +1565,16 @@ void trigger_enqueue_download() {
         return;
     }
 
+    bool multiTrack = is_multi_track_mode();
     int fmtIdx = s_selectedFormatIdx;
-    if (is_multi_track_locked_to_mkv()) {
-        int mkvIdx = find_mkv_format_index();
-        if (mkvIdx >= 0) fmtIdx = mkvIdx;
+    if (multiTrack) {
+        if (s_isAudioMode) {
+            int m4aIdx = find_format_index_case_insensitive(s_audioFormats, L"m4a");
+            if (m4aIdx >= 0) fmtIdx = m4aIdx;
+        } else {
+            int mkvIdx = find_format_index_case_insensitive(s_videoFormats, L"mkv");
+            if (mkvIdx >= 0) fmtIdx = mkvIdx;
+        }
     }
 
     std::wstring saveDir = trim_w(s_boxDir.text);
@@ -1571,8 +1654,9 @@ std::wstring format_task_tracks_summary(const QueueTask& t) {
 }
 
 std::wstring format_task_format_name(const QueueTask& t) {
-    bool multiTrack = (!t.isAudio && t.selectedLangs.size() > 1);
+    bool multiTrack = (t.selectedLangs.size() > 1);
     if (t.isAudio) {
+        if (multiTrack) return L"m4a";
         if (t.formatIdx >= 0 && t.formatIdx < static_cast<int>(t.audioFormats.size())) {
             return t.audioFormats[t.formatIdx];
         }
@@ -1692,7 +1776,14 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 Gdiplus::RectF thumbSlot(innerX, y, innerW, thumbH);
                 draw_flat_box(g, thumbSlot, UiColor::SlotBg(), UiColor::Border(), true);
                 if (data->img && data->img->GetLastStatus() == Gdiplus::Ok) {
-                    draw_image_aspect_fit(g, data->img, thumbSlot);
+                    float inPad = sf(1.5f);
+                    Gdiplus::RectF innerThumb(
+                        thumbSlot.X + inPad,
+                        thumbSlot.Y + inPad,
+                        std::max(1.0f, thumbSlot.Width - inPad * 2.0f),
+                        std::max(1.0f, thumbSlot.Height - inPad * 2.0f)
+                    );
+                    draw_image_aspect_fit(g, data->img, innerThumb);
                 } else {
                     Gdiplus::StringFormat cFmt;
                     cFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
@@ -2648,6 +2739,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             s_boxUrl.focused = false;
             s_boxDir.focused = false;
+            s_boxUrl.selAnchor = s_boxUrl.caretPos;
+            s_boxDir.selAnchor = s_boxDir.caretPos;
             KillTimer(hwnd, IDT_CARET_BLINK);
 
             int closeId = 0;
@@ -2826,7 +2919,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (found && target.state == TaskState::Queued && target.trackVariants.size() > 1) {
                 std::vector<std::wstring> updated = show_track_picker_dialog(
-                    hwnd, target.title, target.trackVariants, target.selectedLangs);
+                    hwnd, target.title, target.isAudio, target.trackVariants, target.selectedLangs);
                 update_queued_task_tracks(target.id, updated);
                 return 0;
             }
@@ -2910,12 +3003,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetFocus(hwnd);
             } else if (id == ID_BTN_TRACKS && code == BN_CLICKED && s_metaLoaded && s_trackVariants.size() > 1) {
                 std::vector<std::wstring> updated = show_track_picker_dialog(
-                    hwnd, s_lastFetchedTitle, s_trackVariants, s_selectedLangs);
+                    hwnd, s_lastFetchedTitle, s_isAudioMode, s_trackVariants, s_selectedLangs);
                 apply_tracks_selection_to_ui(updated);
-            } else if (id == ID_BTN_FORMAT && code == BN_CLICKED && s_metaLoaded && !is_multi_track_locked_to_mkv()) {
+            } else if (id == ID_BTN_FORMAT && code == BN_CLICKED && s_metaLoaded && !is_multi_track_mode()) {
                 const auto& fmtList = s_isAudioMode ? s_audioFormats : s_videoFormats;
                 std::vector<std::wstring> items = fmtList.empty()
-                    ? (s_isAudioMode ? std::vector<std::wstring>{L"mp3"} : std::vector<std::wstring>{L"mp4"})
+                    ? (s_isAudioMode ? std::vector<std::wstring>{L"mp3", L"wav", L"ogg", L"m4a"} : std::vector<std::wstring>{L"mp4", L"mkv", L"webm"})
                     : fmtList;
                 open_selector_popup(s_btnFormat, items, s_selectedFormatIdx);
             } else if (id == ID_BTN_QUALITY && code == BN_CLICKED && s_metaLoaded) {

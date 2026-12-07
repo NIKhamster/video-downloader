@@ -122,8 +122,8 @@ void HoverTooltips::paint_popup(HWND hwnd, HDC hdc) {
     fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
     fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
-    float padX = sf(9.0f);
-    float padY = sf(6.0f);
+    float padX = sf(8.0f);
+    float padY = sf(5.0f);
     Gdiplus::RectF txtR(padX, padY,
                         std::max(10.0f, static_cast<float>(w) - padX * 2.0f),
                         std::max(10.0f, static_cast<float>(h) - padY * 2.0f));
@@ -143,35 +143,35 @@ void HoverTooltips::show_at(POINT clientPt, const std::wstring& text) {
     Gdiplus::FontFamily ff(L"Segoe UI");
     Gdiplus::Font fTip(&ff, UiMetrics::GdiFontTipPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
 
-    float maxTextW = sf(340.0f);
+    float maxTextW = sf(240.0f);
     Gdiplus::StringFormat fmt;
     fmt.SetAlignment(Gdiplus::StringAlignmentNear);
     fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
 
     Gdiplus::RectF measured;
     g.MeasureString(text.c_str(), -1, &fTip,
-                    Gdiplus::RectF(0.0f, 0.0f, maxTextW, sf(260.0f)),
+                    Gdiplus::RectF(0.0f, 0.0f, maxTextW, sf(120.0f)),
                     &fmt, &measured);
     ReleaseDC(nullptr, screenDC);
 
-    int padX = s(9);
-    int padY = s(6);
-    int popW = std::clamp(static_cast<int>(std::ceil(measured.Width)) + padX * 2 + 4, s(60), s(360));
-    int popH = std::clamp(static_cast<int>(std::ceil(measured.Height)) + padY * 2 + 4, s(24), s(280));
+    int padX = s(8);
+    int padY = s(5);
+    int popW = std::clamp(static_cast<int>(std::ceil(measured.Width)) + padX * 2 + 2, s(48), s(260));
+    int popH = std::clamp(static_cast<int>(std::ceil(measured.Height)) + padY * 2 + 2, s(22), s(140));
 
     POINT scr = clientPt;
     ClientToScreen(m_owner, &scr);
-    int x = scr.x + s(16);
-    int y = scr.y + s(20);
+    int x = scr.x + s(12);
+    int y = scr.y + s(14);
 
     HMONITOR mon = MonitorFromPoint(scr, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(mon, &mi)) {
-        if (x + popW > mi.rcWork.right - 8) x = std::max(mi.rcWork.left + 8, scr.x - popW - s(12));
-        if (x < mi.rcWork.left + 8) x = mi.rcWork.left + 8;
-        if (y + popH > mi.rcWork.bottom - 8) y = std::max(mi.rcWork.top + 8, scr.y - popH - s(12));
-        if (y < mi.rcWork.top + 8) y = mi.rcWork.top + 8;
+        if (x + popW > mi.rcWork.right - 6) x = std::max(mi.rcWork.left + 6, scr.x - popW - s(10));
+        if (x < mi.rcWork.left + 6) x = mi.rcWork.left + 6;
+        if (y + popH > mi.rcWork.bottom - 6) y = std::max(mi.rcWork.top + 6, scr.y - popH - s(10));
+        if (y < mi.rcWork.top + 6) y = mi.rcWork.top + 6;
     }
 
     SetWindowPos(m_popup, HWND_TOPMOST, x, y, popW, popH, SWP_NOACTIVATE | SWP_SHOWWINDOW);

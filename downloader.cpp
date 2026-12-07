@@ -452,81 +452,224 @@ std::wstring detect_platform_from_metadata(const std::string& json) {
     return ext;
 }
 
+std::wstring normalize_lang_key(const std::wstring& rawLow) {
+    std::wstring s = trim_w(rawLow);
+    while (!s.empty() && std::iswdigit(s.back())) {
+        s.pop_back();
+    }
+    size_t sep = s.find_first_of(L"-_");
+    if (sep != std::wstring::npos && sep >= 2) {
+        std::wstring base = s.substr(0, sep);
+        if (!lookup_language_display_name(s).empty()) return s;
+        if (!lookup_language_display_name(base).empty()) return base;
+    }
+    return s;
+}
+
 bool is_plausible_lang_code(const std::wstring& low) {
-    if (low.size() < 2 || low.size() > 12) return false;
-    if (low == L"none" || low == L"null" || low == L"und" || low == L"unknown" ||
-        low == L"auto" || low == L"default" || low == L"ext" ||
-        low == L"format_note" || low == L"language_preference" ||
-        low == L"vcodec" || low == L"acodec" || low == L"protocol") {
+    std::wstring norm = normalize_lang_key(low);
+    if (norm.size() < 2 || norm.size() > 12) return false;
+    if (norm == L"none" || norm == L"null" || norm == L"und" || norm == L"unknown" ||
+        norm == L"auto" || norm == L"default" || norm == L"ext" ||
+        norm == L"format_note" || norm == L"language_preference" ||
+        norm == L"vcodec" || norm == L"acodec" || norm == L"protocol") {
         return false;
     }
-    for (wchar_t c : low) {
+    for (wchar_t c : norm) {
         bool ok = (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_';
         if (!ok) return false;
     }
     return true;
 }
 
-void collect_track_variants(const std::string& json, MetaResult& res) {
-    std::set<std::wstring> foundLangs;
-    std::map<std::wstring, std::wstring> langNotes;
+bool is_latin_or_cyrillic_only(const std::wstring& s) {
+    bool hasLetter = false;
+    for (wchar_t c : s) {
+        if (std::iswspace(c) || std::iswpunct(c) || std::iswdigit(c)) continue;
+        bool lat = (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+                   (c >= 0x00C0 && c <= 0x024F);
+        bool cyr = (c >= 0x0400 && c <= 0x052F);
+        if (!lat && !cyr) return false;
+        hasLetter = true;
+    }
+    return hasLetter;
+}
 
-    size_t pos = 0;
-    while ((pos = json.find("\"language\"", pos)) != std::string::npos) {
-        size_t colon = json.find(':', pos + 10);
-        if (colon == std::string::npos) break;
+std::wstring extract_vk_track_name(const std::wstring& note) {
+    std::wstring s = trim_w(note);
+    if (s.empty()) return L"";
 
-        size_t valStart = colon + 1;
-        while (valStart < json.size() && std::isspace(static_cast<unsigned char>(json[valStart]))) ++valStart;
-        if (valStart >= json.size() || json[valStart] != '"') {
-            pos = colon + 1;
-            continue;
-        }
-
-        size_t q2 = valStart + 1;
-        while (q2 < json.size()) {
-            if (json[q2] == '\\' && q2 + 1 < json.size()) {
-                q2 += 2;
-                continue;
-            }
-            if (json[q2] == '"') break;
-            ++q2;
-        }
-        if (q2 >= json.size()) break;
-
-        std::wstring lang = trim_w(utf8_to_wide(json.substr(valStart + 1, q2 - valStart - 1)));
-        std::wstring low = to_lower_w(lang);
-        if (is_plausible_lang_code(low)) {
-            foundLangs.insert(low);
-
-            size_t winStart = (pos > 240) ? (pos - 240) : 0;
-            size_t winEnd = std::min(json.size(), pos + 360);
-            std::string win = json.substr(winStart, winEnd - winStart);
-            std::wstring note = extract_json_wstring(win, "format_note");
-            if (!note.empty() && to_lower_w(note).find(L"audio") != std::wstring::npos) {
-                langNotes[low] = note;
-            }
-        }
-        pos = q2 + 1;
+    size_t commaPos = s.find(L',');
+    if (commaPos != std::wstring::npos) {
+        s = trim_w(s.substr(0, commaPos));
+    }
+    size_t parenPos = s.find(L'(');
+    if (parenPos != std::wstring::npos) {
+        s = trim_w(s.substr(0, parenPos));
     }
 
-    if (foundLangs.size() <= 1) return;
+    std::wstring low = to_lower_w(s);
+    if (low.empty() ||
+        low == L"dash audio" ||
+        low == L"audio only" ||
+        low.rfind(L"track_", 0) == 0 ||
+        low.rfind(L"dash", 0) == 0 ||
+        low == L"low" ||
+        low == L"medium" ||
+        low == L"high" ||
+        low == L"lowest") {
+        return L"";
+    }
+    return s;
+}
+
+std::wstring extract_youtube_track_name(const std::wstring& note, const std::wstring& langRaw) {
+    std::wstring s = trim_w(note);
+    size_t dashPos = s.rfind(L" - ");
+    if (dashPos != std::wstring::npos) {
+        std::wstring tail = to_lower_w(trim_w(s.substr(dashPos + 3)));
+        if (tail == L"dubbed" || tail == L"original") {
+            s = trim_w(s.substr(0, dashPos));
+        }
+    }
+
+    std::wstring normLang = is_plausible_lang_code(langRaw) ? normalize_lang_key(langRaw) : L"";
+    std::wstring prettyLang = normLang.empty() ? L"" : lookup_language_display_name(normLang);
+
+    if (!prettyLang.empty()) {
+        return prettyLang;
+    }
+    if (!s.empty() && is_latin_or_cyrillic_only(s)) {
+        return s;
+    }
+    if (!langRaw.empty() && is_plausible_lang_code(langRaw)) {
+        return langRaw;
+    }
+    if (!s.empty()) {
+        return is_plausible_lang_code(langRaw) ? langRaw : L"Track";
+    }
+    return L"";
+}
+
+void collect_track_variants(const std::string& json, MetaResult& res) {
+    std::wstring extKey = to_lower_w(detect_platform_from_metadata(json));
+    std::wstring webUrl = to_lower_w(extract_json_wstring(json, "webpage_url"));
+    bool isYouTube = (extKey.find(L"youtube") != std::wstring::npos) ||
+                     (webUrl.find(L"youtube.com") != std::wstring::npos) ||
+                     (webUrl.find(L"youtu.be") != std::wstring::npos);
+
+    std::vector<TrackVariant> streamVariants;
+    std::set<std::wstring> seenNames;
+    std::set<std::wstring> seenCodes;
+    int fallbackIdx = 1;
+
+    size_t fmtPos = json.find("\"formats\"");
+    if (fmtPos != std::string::npos) {
+        size_t arrStart = json.find('[', fmtPos);
+        if (arrStart != std::string::npos) {
+            size_t arrEnd = json.size();
+            const char* stopKeys[] = {
+                "\"thumbnails\"",
+                "\"automatic_captions\"",
+                "\"subtitles\"",
+                "\"requested_formats\"",
+                "\"requested_downloads\""
+            };
+            for (const char* sk : stopKeys) {
+                size_t p = json.find(sk, arrStart);
+                if (p != std::string::npos && p < arrEnd) {
+                    arrEnd = p;
+                }
+            }
+
+            std::string slice = json.substr(arrStart, arrEnd - arrStart);
+            int depth = 0;
+            size_t objStart = std::string::npos;
+            bool inString = false;
+
+            for (size_t i = 0; i < slice.size(); ++i) {
+                char c = slice[i];
+                if (c == '"' && (i == 0 || slice[i - 1] != '\\')) {
+                    inString = !inString;
+                }
+                if (inString) continue;
+
+                if (c == '{') {
+                    if (depth == 0) objStart = i;
+                    ++depth;
+                } else if (c == '}') {
+                    --depth;
+                    if (depth == 0 && objStart != std::string::npos) {
+                        std::string obj = slice.substr(objStart, i - objStart + 1);
+                        objStart = std::string::npos;
+
+                        std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(obj, "acodec")));
+                        std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(obj, "vcodec")));
+                        std::wstring resStr = to_lower_w(trim_w(extract_json_wstring(obj, "resolution")));
+
+                        bool isAudioStream = (!acodec.empty() && acodec != L"none") ||
+                                             (vcodec == L"none") ||
+                                             (resStr.find(L"audio only") != std::wstring::npos);
+                        if (!isAudioStream) continue;
+                        if (!vcodec.empty() && vcodec != L"none") continue;
+
+                        std::wstring fmtId = trim_w(extract_json_wstring(obj, "format_id"));
+                        std::wstring langRaw = to_lower_w(trim_w(extract_json_wstring(obj, "language")));
+                        std::wstring note = trim_w(extract_json_wstring(obj, "format_note"));
+
+                        std::wstring label;
+                        if (isYouTube) {
+                            label = extract_youtube_track_name(note, langRaw);
+                        } else {
+                            label = extract_vk_track_name(note);
+                            if (label.empty()) {
+                                if (is_plausible_lang_code(langRaw)) {
+                                    std::wstring norm = normalize_lang_key(langRaw);
+                                    std::wstring pretty = lookup_language_display_name(norm);
+                                    label = pretty.empty() ? langRaw : pretty;
+                                } else if (!fmtId.empty() && to_lower_w(fmtId).rfind(L"dash_sep", 0) != 0) {
+                                    label = fmtId;
+                                } else {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if (label.empty()) continue;
+
+                        std::wstring lowLbl = to_lower_w(label);
+                        if (!seenNames.insert(lowLbl).second) continue;
+
+                        std::wstring code;
+                        if (isYouTube && is_plausible_lang_code(langRaw)) {
+                            code = L"lang:" + langRaw;
+                        } else if (!fmtId.empty()) {
+                            code = L"fmt:" + fmtId;
+                        } else if (is_plausible_lang_code(langRaw)) {
+                            code = L"lang:" + langRaw;
+                        } else {
+                            code = L"fmt:track_" + std::to_wstring(fallbackIdx++);
+                        }
+                        if (code.empty() || !seenCodes.insert(code).second) continue;
+
+                        TrackVariant tv;
+                        tv.code = code;
+                        tv.label = label;
+                        streamVariants.push_back(std::move(tv));
+                    }
+                }
+            }
+        }
+    }
+
+    if (streamVariants.size() <= 1) return;
 
     TrackVariant autoVar;
     autoVar.code = L"";
     autoVar.label = AppText::DefaultAutoTrack;
     res.track_variants.push_back(std::move(autoVar));
 
-    for (const auto& code : foundLangs) {
-        TrackVariant tv;
-        tv.code = code;
-        std::wstring pretty = lookup_language_display_name(code);
-        auto itNote = langNotes.find(code);
-        if (itNote != langNotes.end() && !itNote->second.empty()) {
-            tv.label = pretty.empty() ? itNote->second : (pretty + L" (" + itNote->second + L")");
-        } else {
-            tv.label = pretty.empty() ? code : (pretty + L" [" + code + L"]");
-        }
+    for (auto& tv : streamVariants) {
         res.track_variants.push_back(std::move(tv));
     }
 }
@@ -540,16 +683,35 @@ bool is_clean_ext(const std::wstring& ext) {
     return true;
 }
 
+bool is_clean_audio_ext(const std::wstring& ext) {
+    if (!is_clean_ext(ext)) return false;
+    return ext == L"mp3" || ext == L"wav" || ext == L"ogg" || ext == L"m4a" ||
+           ext == L"aac" || ext == L"flac" || ext == L"opus" || ext == L"webm";
+}
+
 void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
     res.video_formats.clear();
     res.audio_formats.clear();
     res.video_qualities.clear();
     res.audio_qualities.clear();
 
-    std::set<std::wstring> vExts;
-    std::set<std::wstring> aExts;
+    std::vector<std::wstring> vList = {L"mp4", L"mkv", L"webm"};
+    std::vector<std::wstring> aList = {L"mp3", L"wav", L"ogg", L"m4a"};
+    std::set<std::wstring> vSeen(vList.begin(), vList.end());
+    std::set<std::wstring> aSeen(aList.begin(), aList.end());
     std::set<int, std::greater<int>> heights;
     std::set<int, std::greater<int>> abrs;
+
+    auto add_video_ext = [&](const std::wstring& ext) {
+        if (is_clean_ext(ext) && vSeen.insert(ext).second) {
+            vList.push_back(ext);
+        }
+    };
+    auto add_audio_ext = [&](const std::wstring& ext) {
+        if (is_clean_audio_ext(ext) && aSeen.insert(ext).second) {
+            aList.push_back(ext);
+        }
+    };
 
     size_t fmtPos = json.find("\"formats\"");
     if (fmtPos != std::string::npos) {
@@ -585,7 +747,7 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
                         heights.insert(static_cast<int>(h));
                     }
                     std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
-                    if (is_clean_ext(ext)) vExts.insert(ext);
+                    add_video_ext(ext);
                 }
                 pos += 8;
             }
@@ -596,46 +758,23 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
                 size_t winR = std::min(slice.size(), pos + 220);
                 std::string win = slice.substr(winL, winR - winL);
 
+                std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(win, "vcodec")));
                 std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(win, "acodec")));
-                if (acodec != L"none") {
+                if ((vcodec.empty() || vcodec == L"none") && !acodec.empty() && acodec != L"none") {
                     long long abr = extract_json_ll(win, "abr");
                     if (abr >= 16 && abr <= 1024) {
                         abrs.insert(static_cast<int>(abr));
                     }
                     std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
-                    if (is_clean_ext(ext)) aExts.insert(ext);
-                }
-                pos += 5;
-            }
-
-            pos = 0;
-            while ((pos = slice.find("\"ext\"", pos)) != std::string::npos) {
-                size_t winL = (pos > 60) ? (pos - 60) : 0;
-                size_t winR = std::min(slice.size(), pos + 260);
-                std::string win = slice.substr(winL, winR - winL);
-                std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
-                if (is_clean_ext(ext)) {
-                    std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(win, "vcodec")));
-                    std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(win, "acodec")));
-                    if (!vcodec.empty() && vcodec != L"none") vExts.insert(ext);
-                    if (!acodec.empty() && acodec != L"none") aExts.insert(ext);
+                    add_audio_ext(ext);
                 }
                 pos += 5;
             }
         }
     }
 
-    if (!vExts.empty()) {
-        res.video_formats.assign(vExts.begin(), vExts.end());
-    } else {
-        res.video_formats = {L"mp4"};
-    }
-
-    if (!aExts.empty()) {
-        res.audio_formats.assign(aExts.begin(), aExts.end());
-    } else {
-        res.audio_formats = {L"mp3"};
-    }
+    res.video_formats = std::move(vList);
+    res.audio_formats = std::move(aList);
 
     res.video_qualities.push_back(QualityOption{
         AppText::BestVideoQuality,
@@ -668,14 +807,42 @@ std::wstring build_kind_label(bool isAudio,
                               const std::wstring& qStr,
                               const std::vector<std::wstring>& selectedLangs,
                               const std::wstring& langCode) {
+    bool multiTrack = (selectedLangs.size() > 1);
+    std::wstring effFmt = multiTrack ? (isAudio ? L"m4a" : L"mkv") : fmtStr;
     std::wstring label = std::wstring(isAudio ? AppText::KindAudio : AppText::KindVideo) +
-                         std::wstring(L" · ") + fmtStr + L" · " + qStr;
-    if (selectedLangs.size() > 1) {
+                         std::wstring(L" · ") + effFmt + L" · " + qStr;
+    if (multiTrack) {
         label += L" · " + std::to_wstring(selectedLangs.size()) + AppText::TracksCountSuffix;
     } else if (!langCode.empty()) {
-        label += L" · " + to_lower_w(langCode);
+        std::wstring shortCode = langCode;
+        if (shortCode.rfind(L"lang:", 0) == 0) shortCode = shortCode.substr(5);
+        else if (shortCode.rfind(L"fmt:", 0) == 0) shortCode = shortCode.substr(4);
+        label += L" · " + to_lower_w(shortCode);
     }
     return label;
+}
+
+std::wstring build_audio_selector_for_code(const std::wstring& rawCode, bool isAudioOnly) {
+    std::wstring c = trim_w(rawCode);
+    if (c.rfind(L"fmt:", 0) == 0) {
+        std::wstring fid = c.substr(4);
+        return isAudioOnly ? (fid + L"/ba/b") : fid;
+    }
+    if (c.rfind(L"lang:", 0) == 0) {
+        c = c.substr(5);
+    }
+    std::wstring lc = to_lower_w(c);
+    std::wstring base = normalize_lang_key(lc);
+    size_t sep = base.find_first_of(L"-_");
+    if (sep != std::wstring::npos) base = base.substr(0, sep);
+
+    if (isAudioOnly) {
+        if (!base.empty() && base != lc) {
+            return L"ba[language=" + lc + L"]/ba[language^=" + base + L"]/ba/b";
+        }
+        return L"ba[language=" + lc + L"]/ba[language^=" + lc + L"]/ba/b";
+    }
+    return L"ba[language=" + lc + L"]";
 }
 
 bool move_or_copy_file(const fs::path& src, const fs::path& dst) {
@@ -701,15 +868,20 @@ void run_single_download(QueueTask& task) {
     if (task.saveDir.empty()) task.saveDir = default_save_dir();
     fs::create_directories(task.saveDir, ec);
 
-    bool multiTrack = (!task.isAudio && task.selectedLangs.size() > 1);
+    bool multiTrack = (task.selectedLangs.size() > 1);
+    bool isAudio = task.isAudio;
 
     std::wstring baseTitle = sanitize_filename(task.title.empty() ? L"video" : task.title);
     std::wstring ext;
-    if (task.isAudio) {
-        if (task.formatIdx >= 0 && task.formatIdx < static_cast<int>(task.audioFormats.size())) {
-            ext = task.audioFormats[task.formatIdx];
+    if (isAudio) {
+        if (multiTrack) {
+            ext = L"m4a";
+        } else {
+            if (task.formatIdx >= 0 && task.formatIdx < static_cast<int>(task.audioFormats.size())) {
+                ext = task.audioFormats[task.formatIdx];
+            }
+            if (ext.empty() || !is_clean_audio_ext(to_lower_w(ext))) ext = L"mp3";
         }
-        if (ext.empty()) ext = L"mp3";
     } else if (multiTrack) {
         ext = L"mkv";
     } else {
@@ -733,7 +905,7 @@ void run_single_download(QueueTask& task) {
     fs::path tempOutFile = workDir / (baseTitle + L"." + ext);
 
     std::wstring qSel;
-    if (task.isAudio) {
+    if (isAudio) {
         if (task.qualityIdx >= 0 && task.qualityIdx < static_cast<int>(task.audioQualities.size())) {
             qSel = task.audioQualities[task.qualityIdx].formatSelector;
         }
@@ -747,41 +919,48 @@ void run_single_download(QueueTask& task) {
 
     std::wstring finalFormatSel = qSel;
     if (multiTrack) {
-        std::wstring vPart = L"bv*";
-        size_t plusPos = qSel.find(L'+');
-        if (plusPos != std::wstring::npos) {
-            vPart = qSel.substr(0, plusPos);
-        }
-
         std::wstring multiAudio;
         for (const auto& code : task.selectedLangs) {
-            std::wstring lc = to_lower_w(trim_w(code));
-            size_t sepPos = lc.find_first_of(L"-_");
-            if (sepPos != std::wstring::npos) lc = lc.substr(0, sepPos);
-            if (!lc.empty()) {
-                multiAudio += L"+ba[language^=" + lc + L"]";
+            std::wstring trackSel = build_audio_selector_for_code(code, false);
+            if (!trackSel.empty()) {
+                multiAudio += multiAudio.empty() ? trackSel : (L"+" + trackSel);
             }
         }
-        if (!multiAudio.empty()) {
-            finalFormatSel = vPart + multiAudio + L"/" + qSel;
+        if (isAudio) {
+            if (!multiAudio.empty()) {
+                finalFormatSel = multiAudio + L"/" + qSel;
+            }
+        } else {
+            std::wstring vPart = L"bv*";
+            size_t plusPos = qSel.find(L'+');
+            if (plusPos != std::wstring::npos) {
+                vPart = qSel.substr(0, plusPos);
+            }
+            if (!multiAudio.empty()) {
+                finalFormatSel = vPart + L"+" + multiAudio + L"/" + qSel;
+            }
         }
     } else if (!task.langCode.empty()) {
-        std::wstring lc = to_lower_w(trim_w(task.langCode));
-        std::wstring baseLang = lc;
-        size_t sepPos = baseLang.find_first_of(L"-_");
-        if (sepPos != std::wstring::npos) baseLang = baseLang.substr(0, sepPos);
-
-        if (!lc.empty()) {
-            std::wstring langPrefix = baseLang.empty() ? lc : baseLang;
-            if (task.isAudio) {
-                finalFormatSel = L"ba[language^=" + langPrefix + L"]/ba[language*=" + langPrefix + L"]/" + qSel;
+        std::wstring singleTrackSel = build_audio_selector_for_code(task.langCode, isAudio);
+        if (!singleTrackSel.empty()) {
+            if (isAudio) {
+                finalFormatSel = singleTrackSel;
             } else {
                 size_t plusPos = qSel.find(L'+');
                 if (plusPos != std::wstring::npos) {
                     std::wstring vPart = qSel.substr(0, plusPos);
-                    finalFormatSel = vPart + L"+ba[language^=" + langPrefix + L"]/" +
-                                     vPart + L"+ba[language*=" + langPrefix + L"]/" +
-                                     qSel;
+                    std::wstring raw = trim_w(task.langCode);
+                    if (raw.rfind(L"lang:", 0) == 0) {
+                        std::wstring lc = to_lower_w(raw.substr(5));
+                        std::wstring base = normalize_lang_key(lc);
+                        size_t sep = base.find_first_of(L"-_");
+                        if (sep != std::wstring::npos) base = base.substr(0, sep);
+                        finalFormatSel = vPart + L"+ba[language=" + lc + L"]/" +
+                                         vPart + L"+ba[language^=" + (base.empty() ? lc : base) + L"]/" +
+                                         qSel;
+                    } else {
+                        finalFormatSel = vPart + L"+" + singleTrackSel + L"/" + qSel;
+                    }
                 }
             }
         }
@@ -799,29 +978,19 @@ void run_single_download(QueueTask& task) {
         cmd << L" --audio-multistreams";
         std::wstring mergerArgs = L"Merger:-map 0 -c copy";
         for (size_t i = 0; i < task.selectedLangs.size(); ++i) {
-            std::wstring iso3 = to_iso639_2_lang(task.selectedLangs[i]);
+            std::wstring raw = trim_w(task.selectedLangs[i]);
+            if (raw.rfind(L"lang:", 0) == 0) raw = raw.substr(5);
+            std::wstring normCode = normalize_lang_key(to_lower_w(raw));
+            std::wstring iso3 = to_iso639_2_lang(normCode);
             if (!iso3.empty()) {
-                std::wstring titleTag = lookup_language_display_name(task.selectedLangs[i]);
-                if (titleTag.empty()) {
-                    titleTag = iso3;
-                    for (wchar_t& c : titleTag) c = static_cast<wchar_t>(std::towupper(c));
-                }
                 std::wstring idxStr = std::to_wstring(i);
-                mergerArgs += L" -metadata:s:a:" + idxStr + L" language=" + iso3 +
-                              L" -metadata:s:a:" + idxStr + L" title=\"" + titleTag + L"\"";
+                mergerArgs += L" -metadata:s:a:" + idxStr + L" language=" + iso3;
             }
         }
         cmd << L" --postprocessor-args " << quote_arg(mergerArgs);
-    } else if (!task.langCode.empty()) {
-        std::wstring lc = to_lower_w(trim_w(task.langCode));
-        size_t dash = lc.find_first_of(L"-_");
-        if (dash != std::wstring::npos) lc = lc.substr(0, dash);
-        if (!lc.empty()) {
-            cmd << L" -S " << quote_arg(L"lang:" + lc + L",res,abr");
-        }
     }
 
-    if (task.isAudio) {
+    if (isAudio) {
         cmd << L" -f " << quote_arg(finalFormatSel)
             << L" -x --audio-format " << quote_arg(ext)
             << L" -o " << quote_arg(tempOutFile.wstring())
@@ -1244,6 +1413,7 @@ void enqueue_download_task(const std::wstring& url,
     t.id = s_nextTaskId.fetch_add(1);
     t.url = url;
     t.saveDir = saveDir.empty() ? default_save_dir() : saveDir;
+    bool multiTrack = (selectedLangs.size() > 1);
     t.isAudio = isAudio;
     t.formatIdx = formatIdx;
     t.qualityIdx = qualityIdx;
@@ -1259,21 +1429,24 @@ void enqueue_download_task(const std::wstring& url,
     t.videoQualities = videoQuals;
     t.audioQualities = audioQuals;
 
-    bool multiTrack = (!isAudio && selectedLangs.size() > 1);
     std::wstring fmtStr;
-    if (isAudio) {
-        fmtStr = (formatIdx >= 0 && formatIdx < static_cast<int>(audioFormats.size())) ? audioFormats[formatIdx] : L"mp3";
+    if (t.isAudio) {
+        if (multiTrack) {
+            fmtStr = L"m4a";
+        } else {
+            fmtStr = (formatIdx >= 0 && formatIdx < static_cast<int>(audioFormats.size())) ? audioFormats[formatIdx] : L"mp3";
+        }
     } else if (multiTrack) {
         fmtStr = L"mkv";
     } else {
         fmtStr = (formatIdx >= 0 && formatIdx < static_cast<int>(videoFormats.size())) ? videoFormats[formatIdx] : L"mp4";
     }
 
-    std::wstring qStr = isAudio
+    std::wstring qStr = t.isAudio
         ? ((qualityIdx >= 0 && qualityIdx < static_cast<int>(audioQuals.size())) ? audioQuals[qualityIdx].label : AppText::BestShort)
         : ((qualityIdx >= 0 && qualityIdx < static_cast<int>(videoQuals.size())) ? videoQuals[qualityIdx].label : AppText::BestShort);
 
-    t.kindLabel = build_kind_label(isAudio, fmtStr, qStr, selectedLangs, langCode);
+    t.kindLabel = build_kind_label(t.isAudio, fmtStr, qStr, selectedLangs, langCode);
     t.status = AppText::QueuedStatus;
     t.percent = 0;
     t.state = TaskState::Queued;
@@ -1299,21 +1472,33 @@ void update_queued_task_tracks(int taskId, const std::vector<std::wstring>& newL
                 t.selectedLangs = newLangs;
                 t.langCode = newLangs.empty() ? L"" : newLangs.front();
 
-                bool multiTrack = (!t.isAudio && t.selectedLangs.size() > 1);
+                bool multiTrack = (t.selectedLangs.size() > 1);
                 if (multiTrack) {
-                    int mkvIdx = -1;
-                    for (size_t i = 0; i < t.videoFormats.size(); ++i) {
-                        if (to_lower_w(t.videoFormats[i]) == L"mkv") {
-                            mkvIdx = static_cast<int>(i);
-                            break;
+                    if (t.isAudio) {
+                        int m4aIdx = -1;
+                        for (size_t i = 0; i < t.audioFormats.size(); ++i) {
+                            if (to_lower_w(t.audioFormats[i]) == L"m4a") {
+                                m4aIdx = static_cast<int>(i);
+                                break;
+                            }
                         }
+                        if (m4aIdx >= 0) t.formatIdx = m4aIdx;
+                    } else {
+                        int mkvIdx = -1;
+                        for (size_t i = 0; i < t.videoFormats.size(); ++i) {
+                            if (to_lower_w(t.videoFormats[i]) == L"mkv") {
+                                mkvIdx = static_cast<int>(i);
+                                break;
+                            }
+                        }
+                        if (mkvIdx >= 0) t.formatIdx = mkvIdx;
                     }
-                    if (mkvIdx >= 0) t.formatIdx = mkvIdx;
                 }
 
                 std::wstring fmtStr;
                 if (t.isAudio) {
-                    fmtStr = (t.formatIdx >= 0 && t.formatIdx < static_cast<int>(t.audioFormats.size())) ? t.audioFormats[t.formatIdx] : L"mp3";
+                    if (multiTrack) fmtStr = L"m4a";
+                    else fmtStr = (t.formatIdx >= 0 && t.formatIdx < static_cast<int>(t.audioFormats.size())) ? t.audioFormats[t.formatIdx] : L"mp3";
                 } else if (multiTrack) {
                     fmtStr = L"mkv";
                 } else {
