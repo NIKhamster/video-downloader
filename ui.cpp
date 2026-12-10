@@ -148,7 +148,8 @@ struct RightLayoutMetrics {
 };
 
 void maybe_show_track_picker_and_apply(MetaResult* res);
-void sync_options_enabled_state();
+void sync_options_enabled_state(bool invalidate = true);
+void recreate_fonts_and_layout(HWND hwnd);
 
 void reset_caret_blink(HWND hwnd) {
     s_caretVisible = true;
@@ -340,10 +341,7 @@ void show_invalid_url_error(const wchar_t* msg) {
     s_metaAuthor = msg ? msg : AppText::InvalidUrlError;
     s_metaDuration = L"-";
     focus_url_box(g_hwnd);
-    sync_options_enabled_state();
-    if (g_hwnd && IsWindow(g_hwnd)) {
-        InvalidateRect(g_hwnd, nullptr, FALSE);
-    }
+    sync_options_enabled_state(true);
 }
 
 void on_url_text_changed() {
@@ -357,7 +355,7 @@ void on_url_text_changed() {
         s_selectedLangCode.clear();
         s_selectedLangs.clear();
         s_trackVariants.clear();
-        sync_options_enabled_state();
+        sync_options_enabled_state(false);
     }
 }
 
@@ -791,14 +789,7 @@ void update_selector_labels() {
 
     if (s_btnTracks) {
         SetWindowTextW(s_btnTracks, s_selectedLangs.size() > 1 ? AppText::TracksMultiBtn : AppText::TrackSingleBtn);
-        InvalidateRect(s_btnTracks, nullptr, FALSE);
     }
-
-    if (g_hwnd && IsWindow(g_hwnd)) {
-        InvalidateRect(g_hwnd, nullptr, FALSE);
-    }
-    InvalidateRect(s_btnFormat, nullptr, FALSE);
-    InvalidateRect(s_btnQuality, nullptr, FALSE);
 }
 
 void layout_mode_row(HWND hwnd, BOOL showTracks) {
@@ -810,25 +801,37 @@ void layout_mode_row(HWND hwnd, BOOL showTracks) {
     int gap = s(10);
     int tracksW = s(UiMetrics::TracksBtnW);
 
+    int x1 = m.innerX, w1 = 0;
+    int x2 = 0, w2 = 0;
+    UINT tracksFlags = SWP_NOZORDER | SWP_NOACTIVATE;
+
     if (showTracks) {
         int radAvail = std::max(s(120), m.innerW - tracksW - gap);
         int halfRad = (radAvail - gap) / 2;
-        SetWindowPos(s_radioAudio, nullptr, m.innerX, optTop, halfRad, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(s_radioVideo, nullptr, m.innerX + halfRad + gap, optTop, halfRad, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(s_btnTracks, nullptr, m.innerX + m.innerW - tracksW, optTop, tracksW, rowH,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        x1 = m.innerX;
+        w1 = halfRad;
+        x2 = m.innerX + halfRad + gap;
+        w2 = halfRad;
+        tracksFlags |= SWP_SHOWWINDOW;
     } else {
         int halfW = (m.innerW - gap) / 2;
-        int rightColX = m.innerX + halfW + gap;
-        int rightColW = std::max(s(60), (m.innerX + m.innerW) - rightColX);
-        SetWindowPos(s_radioAudio, nullptr, m.innerX, optTop, halfW, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(s_radioVideo, nullptr, rightColX, optTop, rightColW, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(s_btnTracks, nullptr, m.innerX + m.innerW - tracksW, optTop, tracksW, rowH,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+        x1 = m.innerX;
+        w1 = halfW;
+        x2 = m.innerX + halfW + gap;
+        w2 = std::max(s(60), (m.innerX + m.innerW) - x2);
+        tracksFlags |= SWP_HIDEWINDOW;
+    }
+
+    HDWP hdwp = BeginDeferWindowPos(3);
+    if (hdwp) {
+        hdwp = DeferWindowPos(hdwp, s_radioAudio, nullptr, x1, optTop, w1, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_radioVideo, nullptr, x2, optTop, w2, rowH, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_btnTracks, nullptr, m.innerX + m.innerW - tracksW, optTop, tracksW, rowH, tracksFlags);
+        EndDeferWindowPos(hdwp);
     }
 }
 
-void sync_options_enabled_state() {
+void sync_options_enabled_state(bool invalidate) {
     BOOL allowOptions = (s_metaLoaded && !g_fetchingMeta.load() && !s_finishingFetchAnim) ? TRUE : FALSE;
     BOOL multiTrack = is_multi_track_mode();
     BOOL allowFormat = (allowOptions && !multiTrack) ? TRUE : FALSE;
@@ -843,17 +846,13 @@ void sync_options_enabled_state() {
 
     if (s_btnFetch && IsWindow(s_btnFetch)) {
         EnableWindow(s_btnFetch, (!g_fetchingMeta.load() && !s_finishingFetchAnim) ? TRUE : FALSE);
-        InvalidateRect(s_btnFetch, nullptr, FALSE);
     }
 
     layout_mode_row(g_hwnd, showTracks);
 
-    InvalidateRect(s_radioAudio, nullptr, FALSE);
-    InvalidateRect(s_radioVideo, nullptr, FALSE);
-    InvalidateRect(s_btnFormat, nullptr, FALSE);
-    InvalidateRect(s_btnQuality, nullptr, FALSE);
-    InvalidateRect(s_btnTracks, nullptr, FALSE);
-    InvalidateRect(s_btnAdd, nullptr, FALSE);
+    if (invalidate && g_hwnd && IsWindow(g_hwnd)) {
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
 }
 
 void populate_mode_options(bool isAudio) {
@@ -872,7 +871,7 @@ void populate_mode_options(bool isAudio) {
     }
 
     update_selector_labels();
-    sync_options_enabled_state();
+    sync_options_enabled_state(true);
 }
 
 void reset_right_panel_to_start() {
@@ -901,8 +900,6 @@ void reset_right_panel_to_start() {
     s_metaAuthor = std::wstring(AppText::AuthorPrefix) + L"-";
     s_metaDuration = L"-";
     populate_mode_options(false);
-    sync_options_enabled_state();
-    if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 void apply_tracks_selection_to_ui(const std::vector<std::wstring>& chosenCodes) {
@@ -918,7 +915,7 @@ void apply_tracks_selection_to_ui(const std::vector<std::wstring>& chosenCodes) 
         }
     }
     update_selector_labels();
-    sync_options_enabled_state();
+    sync_options_enabled_state(true);
 }
 
 std::vector<std::wstring> show_track_picker_dialog(HWND owner,
@@ -1325,8 +1322,13 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    EnableWindow(owner, TRUE);
-    SetForegroundWindow(owner);
+
+    if (IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        InvalidateRect(owner, nullptr, FALSE);
+        UpdateWindow(owner);
+        SetForegroundWindow(owner);
+    }
 
     std::vector<std::wstring> out;
     for (const auto& tv : variants) {
@@ -1378,7 +1380,7 @@ void apply_fetched_metadata_to_ui(MetaResult* res) {
     }
 
     update_selector_labels();
-    sync_options_enabled_state();
+    sync_options_enabled_state(false);
 
     clear_preview_image();
     if (res->ok && !res->thumb_bytes.empty()) {
@@ -1436,7 +1438,7 @@ void open_selector_popup(HWND anchorBtn, const std::vector<std::wstring>& items,
     RECT r{};
     GetWindowRect(anchorBtn, &r);
     s_activeMenuItems = items;
-    s_activeMenuWidth = std::max(140, static_cast<int>(r.right - r.left));
+    s_activeMenuWidth = std::max(1, static_cast<int>(r.right - r.left));
 
     HMENU hMenu = CreatePopupMenu();
     for (size_t i = 0; i < items.size(); ++i) {
@@ -1458,6 +1460,7 @@ void open_selector_popup(HWND anchorBtn, const std::vector<std::wstring>& items,
     if (chosen >= 1000 && chosen < 1000 + static_cast<int>(items.size())) {
         targetIdx = chosen - 1000;
         update_selector_labels();
+        if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
     }
 }
 
@@ -1476,19 +1479,14 @@ void recreate_fonts_and_layout(HWND hwnd) {
     int editTop = m.b1Top + s(10);
     int editUrlW = std::max(s(80), m.innerW - fetchW - gap);
     s_boxUrl.rect = RECT{m.innerX, editTop, m.innerX + editUrlW, editTop + editH};
-    SetWindowPos(s_btnFetch, nullptr, m.innerX + m.innerW - fetchW, editTop, fetchW, editH,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
 
-    BOOL showTracks = (s_metaLoaded && !g_fetchingMeta.load() && s_trackVariants.size() > 1) ? TRUE : FALSE;
-    layout_mode_row(hwnd, showTracks);
+    BOOL allowOptions = (s_metaLoaded && !g_fetchingMeta.load() && !s_finishingFetchAnim) ? TRUE : FALSE;
+    BOOL showTracks = (allowOptions && s_trackVariants.size() > 1) ? TRUE : FALSE;
 
     int comboTop = m.b2Top + s(43);
     int halfW = (m.innerW - gap) / 2;
     int rightColX = m.innerX + halfW + gap;
     int rightColW = std::max(s(60), (m.innerX + m.innerW) - rightColX);
-
-    SetWindowPos(s_btnFormat, nullptr, m.innerX, comboTop + s(18), halfW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnQuality, nullptr, rightColX, comboTop + s(18), rightColW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
 
     int dirY = m.b3Top + s(12);
     int openW = s(UiMetrics::OpenDirBtnW);
@@ -1496,22 +1494,31 @@ void recreate_fonts_and_layout(HWND hwnd) {
     int dGap = s(UiMetrics::DirBtnGap);
     int editDirW = std::max(s(70), m.innerW - browseW - openW - dGap * 2);
     s_boxDir.rect = RECT{m.innerX, dirY, m.innerX + editDirW, dirY + editH};
-    SetWindowPos(s_btnBrowse, nullptr, m.innerX + editDirW + dGap, dirY, browseW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(s_btnOpenDir, nullptr, m.innerX + editDirW + dGap + browseW + dGap, dirY, openW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
 
     int addY = dirY + s(38);
-    SetWindowPos(s_btnAdd, nullptr, m.innerX, addY, m.innerW, s(34), SWP_NOZORDER | SWP_NOACTIVATE);
+
+    HDWP hdwp = BeginDeferWindowPos(7);
+    if (hdwp) {
+        hdwp = DeferWindowPos(hdwp, s_btnFetch, nullptr, m.innerX + m.innerW - fetchW, editTop, fetchW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_btnFormat, nullptr, m.innerX, comboTop + s(18), halfW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_btnQuality, nullptr, rightColX, comboTop + s(18), rightColW, s(26), SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_btnBrowse, nullptr, m.innerX + editDirW + dGap, dirY, browseW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_btnOpenDir, nullptr, m.innerX + editDirW + dGap + browseW + dGap, dirY, openW, editH, SWP_NOZORDER | SWP_NOACTIVATE);
+        hdwp = DeferWindowPos(hdwp, s_btnAdd, nullptr, m.innerX, addY, m.innerW, s(34), SWP_NOZORDER | SWP_NOACTIVATE);
+        EndDeferWindowPos(hdwp);
+    }
+
+    layout_mode_row(hwnd, showTracks);
 
     HWND controls[] = {
         s_btnFetch, s_radioAudio, s_radioVideo, s_btnTracks,
         s_btnFormat, s_btnQuality, s_btnBrowse, s_btnOpenDir
     };
     for (HWND c : controls) {
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(s_fontRegular), TRUE);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(s_fontRegular), FALSE);
     }
-    SendMessageW(s_btnAdd, WM_SETFONT, reinterpret_cast<WPARAM>(s_fontBold), TRUE);
+    SendMessageW(s_btnAdd, WM_SETFONT, reinterpret_cast<WPARAM>(s_fontBold), FALSE);
 
-    sync_options_enabled_state();
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -1535,7 +1542,7 @@ void trigger_fetch_metadata() {
     s_selectedLangs.clear();
     s_trackVariants.clear();
     s_boxUrl.selAnchor = s_boxUrl.caretPos;
-    sync_options_enabled_state();
+    sync_options_enabled_state(false);
 
     s_metaPlatform = AppText::FetchingSource;
     s_metaTitle = AppText::FetchingTitle;
@@ -1962,9 +1969,15 @@ void draw_menu_item(const DRAWITEMSTRUCT* dis) {
     Gdiplus::SolidBrush bg(selected ? UiColor::MenuHover() : UiColor::MenuBg());
     g.FillRectangle(&bg, 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
 
-    if (checked && !selected) {
+    float barW = sf(3.0f);
+    float barInsetY = sf(4.0f);
+    float barX = sf(5.0f);
+    float textPadX = sf(15.0f);
+
+    if (checked) {
         Gdiplus::SolidBrush bar(UiColor::Accent());
-        g.FillRectangle(&bar, 0.0f, 0.0f, sf(3.0f), static_cast<float>(h));
+        float barH = std::max(4.0f, static_cast<float>(h) - barInsetY * 2.0f);
+        g.FillRectangle(&bar, barX, barInsetY, barW, barH);
     }
 
     std::wstring label = (idx >= 0 && idx < static_cast<int>(s_activeMenuItems.size()))
@@ -1980,9 +1993,8 @@ void draw_menu_item(const DRAWITEMSTRUCT* dis) {
     sfFmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
     sfFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-    g.DrawString(label.c_str(), -1, &fItem,
-                 Gdiplus::RectF(sf(10.0f), 0.0f, std::max(sf(10.0f), static_cast<float>(w) - sf(18.0f)), static_cast<float>(h)),
-                 &sfFmt, &brText);
+    Gdiplus::RectF textBox(textPadX, 0.0f, std::max(sf(10.0f), static_cast<float>(w) - textPadX - sf(10.0f)), static_cast<float>(h));
+    g.DrawString(label.c_str(), -1, &fItem, textBox, &sfFmt, &brText);
 
     BitBlt(dis->hDC, rc.left, rc.top, w, h, memDC, 0, 0, SRCCOPY);
     SelectObject(memDC, oldBmp);
@@ -2184,7 +2196,6 @@ void paint_window(HWND hwnd) {
     Gdiplus::Font fItemTitle(&ff, UiMetrics::GdiFontItemTitlePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
     Gdiplus::Font fItemMeta(&ff, UiMetrics::GdiFontItemMetaPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
     Gdiplus::Font fPct(&ff, UiMetrics::GdiFontPctPt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
-    Gdiplus::Font fClose(&ff, UiMetrics::GdiFontClosePt, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
 
     Gdiplus::SolidBrush brHeader(UiColor::TextMuted());
     Gdiplus::SolidBrush brAccent(UiColor::Accent());
@@ -2255,11 +2266,17 @@ void paint_window(HWND hwnd) {
             };
 
             draw_flat_box(g, rClose, UiColor::BtnIdle(), UiColor::Border(), true);
-            Gdiplus::StringFormat cFmt;
-            cFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-            cFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            cFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-            g.DrawString(L"x", -1, &fClose, rClose, &cFmt, &brWhite);
+            float cx = rClose.X + rClose.Width * 0.5f;
+            float cy = rClose.Y + rClose.Height * 0.5f;
+            float arm = std::min(rClose.Width, rClose.Height) * 0.24f;
+            auto prevSmooth = g.GetSmoothingMode();
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            Gdiplus::Pen xPen(UiColor::TextMain(), sf(1.4f));
+            xPen.SetStartCap(Gdiplus::LineCapRound);
+            xPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&xPen, cx - arm, cy - arm, cx + arm, cy + arm);
+            g.DrawLine(&xPen, cx + arm, cy - arm, cx - arm, cy + arm);
+            g.SetSmoothingMode(prevSmooth);
 
             float pctW = sf(48.0f);
             float pctRight = rClose.X - sf(6.0f);
@@ -3041,7 +3058,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             s_finishingFetchAnim = false;
             s_smoothFetchPct = 0.0f;
             KillTimer(hwnd, IDT_FETCH_PULSE);
-            sync_options_enabled_state();
+            sync_options_enabled_state(false);
             if (res) {
                 if (!res->ok) {
                     apply_fetched_metadata_to_ui(res);

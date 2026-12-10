@@ -606,16 +606,25 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
                         std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(obj, "acodec")));
                         std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(obj, "vcodec")));
                         std::wstring resStr = to_lower_w(trim_w(extract_json_wstring(obj, "resolution")));
+                        std::wstring ext = to_lower_w(trim_w(extract_json_wstring(obj, "ext")));
+                        std::wstring fmtId = trim_w(extract_json_wstring(obj, "format_id"));
+                        std::wstring lowFmtId = to_lower_w(fmtId);
+                        std::wstring note = trim_w(extract_json_wstring(obj, "format_note"));
+                        std::wstring lowNote = to_lower_w(note);
+
+                        if (ext == L"mhtml" ||
+                            lowFmtId.rfind(L"sb", 0) == 0 ||
+                            lowNote.find(L"storyboard") != std::wstring::npos ||
+                            resStr.find(L"storyboard") != std::wstring::npos) {
+                            continue;
+                        }
 
                         bool isAudioStream = (!acodec.empty() && acodec != L"none") ||
-                                             (vcodec == L"none") ||
                                              (resStr.find(L"audio only") != std::wstring::npos);
                         if (!isAudioStream) continue;
                         if (!vcodec.empty() && vcodec != L"none") continue;
 
-                        std::wstring fmtId = trim_w(extract_json_wstring(obj, "format_id"));
                         std::wstring langRaw = to_lower_w(trim_w(extract_json_wstring(obj, "language")));
-                        std::wstring note = trim_w(extract_json_wstring(obj, "format_note"));
 
                         std::wstring label;
                         if (isYouTube) {
@@ -627,7 +636,7 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
                                     std::wstring norm = normalize_lang_key(langRaw);
                                     std::wstring pretty = lookup_language_display_name(norm);
                                     label = pretty.empty() ? langRaw : pretty;
-                                } else if (!fmtId.empty() && to_lower_w(fmtId).rfind(L"dash_sep", 0) != 0) {
+                                } else if (!fmtId.empty() && lowFmtId.rfind(L"dash_sep", 0) != 0) {
                                     label = fmtId;
                                 } else {
                                     continue;
@@ -700,7 +709,6 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
     std::set<std::wstring> vSeen(vList.begin(), vList.end());
     std::set<std::wstring> aSeen(aList.begin(), aList.end());
     std::set<int, std::greater<int>> heights;
-    std::set<int, std::greater<int>> abrs;
 
     auto add_video_ext = [&](const std::wstring& ext) {
         if (is_clean_ext(ext) && vSeen.insert(ext).second) {
@@ -761,10 +769,6 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
                 std::wstring vcodec = to_lower_w(trim_w(extract_json_wstring(win, "vcodec")));
                 std::wstring acodec = to_lower_w(trim_w(extract_json_wstring(win, "acodec")));
                 if ((vcodec.empty() || vcodec == L"none") && !acodec.empty() && acodec != L"none") {
-                    long long abr = extract_json_ll(win, "abr");
-                    if (abr >= 16 && abr <= 1024) {
-                        abrs.insert(static_cast<int>(abr));
-                    }
                     std::wstring ext = to_lower_w(trim_w(extract_json_wstring(win, "ext")));
                     add_audio_ext(ext);
                 }
@@ -791,15 +795,11 @@ void parse_formats_and_qualities(const std::string& json, MetaResult& res) {
         res.video_qualities.push_back(QualityOption{label, sel});
     }
 
-    res.audio_qualities.push_back(QualityOption{
-        AppText::BestAudioQuality,
-        L"ba/b"
-    });
-    for (int abr : abrs) {
-        std::wstring label = std::to_wstring(abr) + L" kbps";
-        std::wstring sel = L"ba[abr<=" + std::to_wstring(abr + 15) + L"]/ba/b";
-        res.audio_qualities.push_back(QualityOption{label, sel});
-    }
+    res.audio_qualities.push_back(QualityOption{AppText::BestAudioQuality, L"ba/b"});
+    res.audio_qualities.push_back(QualityOption{L"320 kbps", L"abr:320"});
+    res.audio_qualities.push_back(QualityOption{L"192 kbps", L"abr:192"});
+    res.audio_qualities.push_back(QualityOption{L"128 kbps", L"abr:128"});
+    res.audio_qualities.push_back(QualityOption{L"96 kbps", L"abr:96"});
 }
 
 std::wstring build_kind_label(bool isAudio,
@@ -904,12 +904,18 @@ void run_single_download(QueueTask& task) {
 
     fs::path tempOutFile = workDir / (baseTitle + L"." + ext);
 
-    std::wstring qSel;
+    std::wstring qSel = L"ba/b";
+    std::wstring audioBitrateKbps;
     if (isAudio) {
         if (task.qualityIdx >= 0 && task.qualityIdx < static_cast<int>(task.audioQualities.size())) {
-            qSel = task.audioQualities[task.qualityIdx].formatSelector;
+            const std::wstring& rawSel = task.audioQualities[task.qualityIdx].formatSelector;
+            if (rawSel.rfind(L"abr:", 0) == 0) {
+                audioBitrateKbps = rawSel.substr(4);
+                qSel = L"ba/b";
+            } else if (!rawSel.empty()) {
+                qSel = rawSel;
+            }
         }
-        if (qSel.empty()) qSel = L"ba/b";
     } else {
         if (task.qualityIdx >= 0 && task.qualityIdx < static_cast<int>(task.videoQualities.size())) {
             qSel = task.videoQualities[task.qualityIdx].formatSelector;
@@ -988,6 +994,8 @@ void run_single_download(QueueTask& task) {
             }
         }
         cmd << L" --postprocessor-args " << quote_arg(mergerArgs);
+    } else if (isAudio && !audioBitrateKbps.empty() && to_lower_w(ext) != L"wav") {
+        cmd << L" --postprocessor-args " << quote_arg(L"ExtractAudio:-b:a " + audioBitrateKbps + L"k");
     }
 
     if (isAudio) {
