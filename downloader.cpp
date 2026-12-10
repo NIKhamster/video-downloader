@@ -454,6 +454,10 @@ std::wstring detect_platform_from_metadata(const std::string& json) {
 
 std::wstring normalize_lang_key(const std::wstring& rawLow) {
     std::wstring s = trim_w(rawLow);
+    size_t drcPos = s.find(L"-drc");
+    if (drcPos != std::wstring::npos) {
+        s.erase(drcPos);
+    }
     while (!s.empty() && std::iswdigit(s.back())) {
         s.pop_back();
     }
@@ -495,6 +499,21 @@ bool is_latin_or_cyrillic_only(const std::wstring& s) {
     return hasLetter;
 }
 
+bool is_technical_quality_note(const std::wstring& rawNote) {
+    std::wstring low = to_lower_w(trim_w(rawNote));
+    if (low.empty()) return true;
+    static const wchar_t* kTechNotes[] = {
+        L"default", L"default, low", L"default, medium", L"default, high",
+        L"low", L"medium", L"high", L"lowest",
+        L"low, drc", L"medium, drc", L"high, drc", L"default, drc", L"drc",
+        L"dash audio", L"audio only"
+    };
+    for (const wchar_t* item : kTechNotes) {
+        if (low == item) return true;
+    }
+    return false;
+}
+
 std::wstring extract_vk_track_name(const std::wstring& note) {
     std::wstring s = trim_w(note);
     if (s.empty()) return L"";
@@ -509,15 +528,8 @@ std::wstring extract_vk_track_name(const std::wstring& note) {
     }
 
     std::wstring low = to_lower_w(s);
-    if (low.empty() ||
-        low == L"dash audio" ||
-        low == L"audio only" ||
-        low.rfind(L"track_", 0) == 0 ||
-        low.rfind(L"dash", 0) == 0 ||
-        low == L"low" ||
-        low == L"medium" ||
-        low == L"high" ||
-        low == L"lowest") {
+    if (low.empty() || is_technical_quality_note(low) ||
+        low.rfind(L"track_", 0) == 0 || low.rfind(L"dash", 0) == 0) {
         return L"";
     }
     return s;
@@ -539,14 +551,11 @@ std::wstring extract_youtube_track_name(const std::wstring& note, const std::wst
     if (!prettyLang.empty()) {
         return prettyLang;
     }
-    if (!s.empty() && is_latin_or_cyrillic_only(s)) {
+    if (!s.empty() && !is_technical_quality_note(s) && is_latin_or_cyrillic_only(s)) {
         return s;
     }
-    if (!langRaw.empty() && is_plausible_lang_code(langRaw)) {
-        return langRaw;
-    }
-    if (!s.empty()) {
-        return is_plausible_lang_code(langRaw) ? langRaw : L"Track";
+    if (!normLang.empty()) {
+        return normLang;
     }
     return L"";
 }
@@ -560,6 +569,7 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
 
     std::vector<TrackVariant> streamVariants;
     std::set<std::wstring> seenNames;
+    std::set<std::wstring> seenLangKeys;
     std::set<std::wstring> seenCodes;
     int fallbackIdx = 1;
 
@@ -625,6 +635,11 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
                         if (!vcodec.empty() && vcodec != L"none") continue;
 
                         std::wstring langRaw = to_lower_w(trim_w(extract_json_wstring(obj, "language")));
+                        std::wstring normLang = is_plausible_lang_code(langRaw) ? normalize_lang_key(langRaw) : L"";
+
+                        if (is_technical_quality_note(note) && normLang.empty()) {
+                            continue;
+                        }
 
                         std::wstring label;
                         if (isYouTube) {
@@ -632,10 +647,9 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
                         } else {
                             label = extract_vk_track_name(note);
                             if (label.empty()) {
-                                if (is_plausible_lang_code(langRaw)) {
-                                    std::wstring norm = normalize_lang_key(langRaw);
-                                    std::wstring pretty = lookup_language_display_name(norm);
-                                    label = pretty.empty() ? langRaw : pretty;
+                                if (!normLang.empty()) {
+                                    std::wstring pretty = lookup_language_display_name(normLang);
+                                    label = pretty.empty() ? normLang : pretty;
                                 } else if (!fmtId.empty() && lowFmtId.rfind(L"dash_sep", 0) != 0) {
                                     label = fmtId;
                                 } else {
@@ -646,16 +660,18 @@ void collect_track_variants(const std::string& json, MetaResult& res) {
 
                         if (label.empty()) continue;
 
+                        if (!normLang.empty() && !seenLangKeys.insert(normLang).second) continue;
+
                         std::wstring lowLbl = to_lower_w(label);
                         if (!seenNames.insert(lowLbl).second) continue;
 
                         std::wstring code;
-                        if (isYouTube && is_plausible_lang_code(langRaw)) {
-                            code = L"lang:" + langRaw;
+                        if (isYouTube && !normLang.empty()) {
+                            code = L"lang:" + normLang;
                         } else if (!fmtId.empty()) {
                             code = L"fmt:" + fmtId;
-                        } else if (is_plausible_lang_code(langRaw)) {
-                            code = L"lang:" + langRaw;
+                        } else if (!normLang.empty()) {
+                            code = L"lang:" + normLang;
                         } else {
                             code = L"fmt:track_" + std::to_wstring(fallbackIdx++);
                         }
