@@ -850,6 +850,9 @@ void sync_options_enabled_state(bool invalidate) {
 
     layout_mode_row(g_hwnd, showTracks);
 
+    if (s_radioAudio && IsWindow(s_radioAudio)) InvalidateRect(s_radioAudio, nullptr, FALSE);
+    if (s_radioVideo && IsWindow(s_radioVideo)) InvalidateRect(s_radioVideo, nullptr, FALSE);
+
     if (invalidate && g_hwnd && IsWindow(g_hwnd)) {
         InvalidateRect(g_hwnd, nullptr, FALSE);
     }
@@ -871,7 +874,10 @@ void populate_mode_options(bool isAudio) {
     }
 
     update_selector_labels();
-    sync_options_enabled_state(true);
+    sync_options_enabled_state(false);
+    if (s_radioAudio && IsWindow(s_radioAudio)) InvalidateRect(s_radioAudio, nullptr, FALSE);
+    if (s_radioVideo && IsWindow(s_radioVideo)) InvalidateRect(s_radioVideo, nullptr, FALSE);
+    if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 void reset_right_panel_to_start() {
@@ -2102,7 +2108,8 @@ void draw_custom_radio(const DRAWITEMSTRUCT* dis) {
     g.FillRectangle(&panelBg, -4.0f, -4.0f, static_cast<float>(w) + 8.0f, static_cast<float>(h) + 8.0f);
 
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    bool checked = !disabled && ((dis->CtlID == ID_RADIO_AUDIO) ? s_isAudioMode : !s_isAudioMode);
+    bool isAudioBtn = (dis->CtlID == ID_RADIO_AUDIO);
+    bool checked = !disabled && (isAudioBtn ? s_isAudioMode : !s_isAudioMode);
 
     float cy = static_cast<float>(h) * 0.5f;
     float r = sf(6.0f);
