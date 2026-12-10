@@ -29,9 +29,35 @@ HANDLE g_activeChildProcess = nullptr;
 namespace {
 
 std::atomic<int> s_nextTaskId{1};
-std::atomic<bool> s_workerRunning{false};
-std::thread s_workerThread;
 std::atomic<bool> s_appExiting{false};
+
+std::vector<std::pair<DWORD, HANDLE>> s_activeChildren;
+
+void run_single_download_by_id(int taskId);
+
+void register_active_child(DWORD pid, HANDLE hProc) {
+    std::lock_guard<std::mutex> lk(g_procMutex);
+    g_activeChildPid = pid;
+    g_activeChildProcess = hProc;
+    s_activeChildren.push_back({pid, hProc});
+}
+
+void unregister_active_child(DWORD pid) {
+    std::lock_guard<std::mutex> lk(g_procMutex);
+    s_activeChildren.erase(
+        std::remove_if(s_activeChildren.begin(), s_activeChildren.end(),
+                       [pid](const auto& item) { return item.first == pid; }),
+        s_activeChildren.end());
+    if (g_activeChildPid == pid) {
+        if (!s_activeChildren.empty()) {
+            g_activeChildPid = s_activeChildren.back().first;
+            g_activeChildProcess = s_activeChildren.back().second;
+        } else {
+            g_activeChildPid = 0;
+            g_activeChildProcess = nullptr;
+        }
+    }
+}
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return L"";
@@ -186,11 +212,7 @@ std::string run_process_capture_stdout(const std::wstring& cmdLine, DWORD* outEx
         return "";
     }
 
-    {
-        std::lock_guard<std::mutex> lk(g_procMutex);
-        g_activeChildPid = pi.dwProcessId;
-        g_activeChildProcess = pi.hProcess;
-    }
+    register_active_child(pi.dwProcessId, pi.hProcess);
 
     std::string output;
     char buf[4096];
@@ -211,13 +233,7 @@ std::string run_process_capture_stdout(const std::wstring& cmdLine, DWORD* outEx
     GetExitCodeProcess(pi.hProcess, &exitCode);
     if (outExitCode) *outExitCode = exitCode;
 
-    {
-        std::lock_guard<std::mutex> lk(g_procMutex);
-        if (g_activeChildPid == pi.dwProcessId) {
-            g_activeChildPid = 0;
-            g_activeChildProcess = nullptr;
-        }
-    }
+    unregister_active_child(pi.dwProcessId);
 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -842,7 +858,7 @@ std::wstring build_audio_selector_for_code(const std::wstring& rawCode, bool isA
     std::wstring c = trim_w(rawCode);
     if (c.rfind(L"fmt:", 0) == 0) {
         std::wstring fid = c.substr(4);
-        return isAudioOnly ? (fid + L"/ba/b") : fid;
+        return isAudioOnly ? (fid + L"/ba/b") : (fid + L"/ba/b");
     }
     if (c.rfind(L"lang:", 0) == 0) {
         c = c.substr(5);
@@ -875,7 +891,32 @@ bool move_or_copy_file(const fs::path& src, const fs::path& dst) {
     return false;
 }
 
-void run_single_download(QueueTask& task) {
+void spawn_task_thread(int taskId) {
+    if (s_appExiting.load()) return;
+    std::thread th([taskId]() {
+        run_single_download_by_id(taskId);
+    });
+    th.detach();
+}
+
+void run_single_download_by_id(int taskId) {
+    QueueTask task{};
+    {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        bool found = false;
+        for (auto& t : g_tasks) {
+            if (t.id == taskId && t.state == TaskState::Queued) {
+                t.state = TaskState::Downloading;
+                t.status = AppText::StartingStatus;
+                task = t;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return;
+    }
+    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
+
     std::wstring toolsDir = ensure_tools_extracted();
     fs::path ytdlpExe = fs::path(toolsDir) / L"yt-dlp.exe";
     fs::path ffmpegExe = fs::path(toolsDir) / L"ffmpeg.exe";
@@ -906,6 +947,7 @@ void run_single_download(QueueTask& task) {
         }
         if (ext.empty()) ext = L"mp4";
     }
+    std::wstring lowExt = to_lower_w(ext);
 
     wchar_t tempRootBuf[MAX_PATH]{};
     fs::path workDir;
@@ -968,21 +1010,23 @@ void run_single_download(QueueTask& task) {
             if (isAudio) {
                 finalFormatSel = singleTrackSel;
             } else {
+                std::wstring vPart = L"bv*";
+                std::wstring fallbackPart = qSel;
                 size_t plusPos = qSel.find(L'+');
                 if (plusPos != std::wstring::npos) {
-                    std::wstring vPart = qSel.substr(0, plusPos);
-                    std::wstring raw = trim_w(task.langCode);
-                    if (raw.rfind(L"lang:", 0) == 0) {
-                        std::wstring lc = to_lower_w(raw.substr(5));
-                        std::wstring base = normalize_lang_key(lc);
-                        size_t sep = base.find_first_of(L"-_");
-                        if (sep != std::wstring::npos) base = base.substr(0, sep);
-                        finalFormatSel = vPart + L"+ba[language=" + lc + L"]/" +
-                                         vPart + L"+ba[language^=" + (base.empty() ? lc : base) + L"]/" +
-                                         qSel;
-                    } else {
-                        finalFormatSel = vPart + L"+" + singleTrackSel + L"/" + qSel;
-                    }
+                    vPart = qSel.substr(0, plusPos);
+                }
+                std::wstring raw = trim_w(task.langCode);
+                if (raw.rfind(L"lang:", 0) == 0) {
+                    std::wstring lc = to_lower_w(raw.substr(5));
+                    std::wstring base = normalize_lang_key(lc);
+                    size_t sep = base.find_first_of(L"-_");
+                    if (sep != std::wstring::npos) base = base.substr(0, sep);
+                    finalFormatSel = vPart + L"+ba[language=" + lc + L"]/" +
+                                     vPart + L"+ba[language^=" + (base.empty() ? lc : base) + L"]/" +
+                                     vPart + L"+ba/" + fallbackPart;
+                } else {
+                    finalFormatSel = vPart + L"+" + singleTrackSel + L"/" + vPart + L"+ba/" + fallbackPart;
                 }
             }
         }
@@ -990,7 +1034,8 @@ void run_single_download(QueueTask& task) {
 
     std::wstringstream cmd;
     cmd << quote_arg(ytdlpExe.wstring())
-        << L" --no-playlist --newline --no-warnings --no-keep-video --no-keep-fragments --retries 3 --fragment-retries 3";
+        << L" --no-playlist --newline --no-warnings --no-keep-video --no-keep-fragments"
+        << L" --retries 3 --fragment-retries 3 -N 8 --http-chunk-size 10M";
 
     if (fs::exists(ffmpegExe, ec)) {
         cmd << L" --ffmpeg-location " << quote_arg(ffmpegExe.parent_path().wstring());
@@ -1010,8 +1055,10 @@ void run_single_download(QueueTask& task) {
             }
         }
         cmd << L" --postprocessor-args " << quote_arg(mergerArgs);
-    } else if (isAudio && !audioBitrateKbps.empty() && to_lower_w(ext) != L"wav") {
+    } else if (isAudio && !audioBitrateKbps.empty() && lowExt != L"wav") {
         cmd << L" --postprocessor-args " << quote_arg(L"ExtractAudio:-b:a " + audioBitrateKbps + L"k");
+    } else if (!isAudio && lowExt == L"mp4") {
+        cmd << L" --postprocessor-args " << quote_arg(L"Merger:-c:v copy -c:a aac -b:a 192k");
     }
 
     if (isAudio) {
@@ -1025,18 +1072,6 @@ void run_single_download(QueueTask& task) {
             << L" -o " << quote_arg(tempOutFile.wstring())
             << L" " << quote_arg(task.url);
     }
-
-    {
-        std::lock_guard<std::mutex> lk(g_queueMutex);
-        for (auto& t : g_tasks) {
-            if (t.id == task.id) {
-                t.state = TaskState::Downloading;
-                t.status = AppText::StartingStatus;
-                break;
-            }
-        }
-    }
-    if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -1084,11 +1119,7 @@ void run_single_download(QueueTask& task) {
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(g_procMutex);
-        g_activeChildPid = pi.dwProcessId;
-        g_activeChildProcess = pi.hProcess;
-    }
+    register_active_child(pi.dwProcessId, pi.hProcess);
 
     int lastSentPct = -1;
     ULONGLONG lastUpdateTick = GetTickCount64();
@@ -1167,13 +1198,7 @@ void run_single_download(QueueTask& task) {
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
 
-    {
-        std::lock_guard<std::mutex> lk(g_procMutex);
-        if (g_activeChildPid == pi.dwProcessId) {
-            g_activeChildPid = 0;
-            g_activeChildProcess = nullptr;
-        }
-    }
+    unregister_active_child(pi.dwProcessId);
 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -1236,31 +1261,6 @@ void run_single_download(QueueTask& task) {
         }
     }
     if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
-}
-
-void worker_loop() {
-    while (!s_appExiting.load()) {
-        QueueTask nextTask{};
-        bool hasTask = false;
-        {
-            std::lock_guard<std::mutex> lk(g_queueMutex);
-            for (const auto& t : g_tasks) {
-                if (t.state == TaskState::Queued) {
-                    nextTask = t;
-                    hasTask = true;
-                    break;
-                }
-            }
-        }
-
-        if (!hasTask) {
-            Sleep(120);
-            continue;
-        }
-
-        run_single_download(nextTask);
-    }
-    s_workerRunning = false;
 }
 
 }
@@ -1475,15 +1475,13 @@ void enqueue_download_task(const std::wstring& url,
     t.percent = 0;
     t.state = TaskState::Queued;
 
+    int spawnedId = t.id;
     {
         std::lock_guard<std::mutex> lk(g_queueMutex);
         g_tasks.push_back(std::move(t));
     }
 
-    if (!s_workerRunning.exchange(true)) {
-        if (s_workerThread.joinable()) s_workerThread.join();
-        s_workerThread = std::thread(worker_loop);
-    }
+    spawn_task_thread(spawnedId);
 
     if (g_hwnd && IsWindow(g_hwnd)) PostMessageW(g_hwnd, WM_APP_QUEUE_UPDATE, 0, 0);
 }
@@ -1554,7 +1552,14 @@ void remove_single_task(int taskId) {
 
 void shutdown_downloader_workers() {
     s_appExiting = true;
-    if (s_workerThread.joinable()) {
-        s_workerThread.join();
+    std::vector<DWORD> pids;
+    {
+        std::lock_guard<std::mutex> lk(g_procMutex);
+        for (const auto& item : s_activeChildren) {
+            if (item.first != 0) pids.push_back(item.first);
+        }
+    }
+    for (DWORD pid : pids) {
+        terminate_process_tree_by_pid(pid);
     }
 }

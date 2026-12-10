@@ -38,6 +38,9 @@ constexpr UINT_PTR IDT_URL_ERROR_FADE = 77;
 constexpr UINT_PTR IDT_FETCH_PULSE = 78;
 constexpr UINT_PTR IDT_CARET_BLINK = 79;
 
+constexpr size_t kMaxUrlChars = 4096;
+constexpr size_t kMaxDirChars = 1024;
+
 struct TrackPickerState {
     std::wstring title;
     std::wstring fullTitle;
@@ -219,6 +222,15 @@ void configure_textbox_format(Gdiplus::StringFormat& fmt) {
     fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap);
 }
 
+void clamp_box_text(GdiTextBox& tb) {
+    size_t lim = tb.isUrl ? kMaxUrlChars : kMaxDirChars;
+    if (tb.text.size() > lim) {
+        tb.text.resize(lim);
+    }
+    tb.caretPos = std::min(tb.caretPos, tb.text.size());
+    tb.selAnchor = std::min(tb.selAnchor, tb.text.size());
+}
+
 float measure_text_width(Gdiplus::Graphics& g, const Gdiplus::Font& font, const std::wstring& sub) {
     if (sub.empty()) return 0.0f;
     Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
@@ -236,16 +248,18 @@ float caret_offset_in_box(Gdiplus::Graphics& g, const Gdiplus::Font& font,
     size_t clampedPos = std::min(pos, text.size());
     if (text.empty() || clampedPos == 0) return 0.0f;
 
-    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-    configure_textbox_format(fmt);
-    Gdiplus::CharacterRange range(0, static_cast<INT>(clampedPos));
-    fmt.SetMeasurableCharacterRanges(1, &range);
+    if (clampedPos <= 512) {
+        Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+        configure_textbox_format(fmt);
+        Gdiplus::CharacterRange range(0, static_cast<INT>(clampedPos));
+        fmt.SetMeasurableCharacterRanges(1, &range);
 
-    Gdiplus::Region region;
-    if (g.MeasureCharacterRanges(text.c_str(), static_cast<INT>(text.size()), &font, layoutBox, &fmt, 1, &region) == Gdiplus::Ok) {
-        Gdiplus::RectF rBound{};
-        if (region.GetBounds(&rBound, &g) == Gdiplus::Ok && rBound.Width > 0.0f) {
-            return rBound.GetRight() - layoutBox.X;
+        Gdiplus::Region region;
+        if (g.MeasureCharacterRanges(text.c_str(), static_cast<INT>(text.size()), &font, layoutBox, &fmt, 1, &region) == Gdiplus::Ok) {
+            Gdiplus::RectF rBound{};
+            if (region.GetBounds(&rBound, &g) == Gdiplus::Ok && rBound.Width > 0.0f) {
+                return rBound.GetRight() - layoutBox.X;
+            }
         }
     }
     return measure_text_width(g, font, text.substr(0, clampedPos));
@@ -258,14 +272,15 @@ size_t hit_test_textbox_index(Gdiplus::Graphics& g, const Gdiplus::Font& font,
     if (targetRelX <= 0.0f || tb.text.empty()) return 0;
 
     Gdiplus::RectF layoutBox(box.X + padX, box.Y, 100000.0f, box.Height);
-    float prevX = 0.0f;
-    for (size_t i = 1; i <= tb.text.size(); ++i) {
-        float curX = caret_offset_in_box(g, font, layoutBox, tb.text, i);
-        float mid = (prevX + curX) * 0.5f;
-        if (targetRelX <= mid) return i - 1;
-        prevX = curX;
+    size_t lo = 0;
+    size_t hi = tb.text.size();
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        float wMid = caret_offset_in_box(g, font, layoutBox, tb.text, mid + 1);
+        if (wMid < targetRelX) lo = mid + 1;
+        else hi = mid;
     }
-    return tb.text.size();
+    return std::min(lo, tb.text.size());
 }
 
 void ensure_caret_visible(Gdiplus::Graphics& g, const Gdiplus::Font& font,
@@ -363,9 +378,16 @@ void insert_text_into_box(HWND hwnd, GdiTextBox& tb, const std::wstring& ins) {
     size_t a = std::min(tb.caretPos, tb.selAnchor);
     size_t b = std::max(tb.caretPos, tb.selAnchor);
     tb.text.erase(a, b - a);
-    tb.text.insert(a, ins);
-    tb.caretPos = a + ins.size();
+    size_t lim = tb.isUrl ? kMaxUrlChars : kMaxDirChars;
+    if (tb.text.size() < lim) {
+        std::wstring part = ins.substr(0, std::min(ins.size(), lim - tb.text.size()));
+        tb.text.insert(a, part);
+        tb.caretPos = a + part.size();
+    } else {
+        tb.caretPos = a;
+    }
     tb.selAnchor = tb.caretPos;
+    clamp_box_text(tb);
     reset_caret_blink(hwnd);
     if (tb.isUrl) on_url_text_changed();
     if (hwnd && IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
@@ -398,7 +420,8 @@ void paste_from_clipboard(HWND hwnd, GdiTextBox& tb) {
     if (hData) {
         const wchar_t* pTxt = static_cast<const wchar_t*>(GlobalLock(hData));
         if (pTxt) {
-            std::wstring pasted(pTxt);
+            size_t rawLen = wcsnlen(pTxt, 65536);
+            std::wstring pasted(pTxt, rawLen);
             pasted.erase(std::remove(pasted.begin(), pasted.end(), L'\r'), pasted.end());
             pasted.erase(std::remove(pasted.begin(), pasted.end(), L'\n'), pasted.end());
             insert_text_into_box(hwnd, tb, pasted);
@@ -408,12 +431,14 @@ void paste_from_clipboard(HWND hwnd, GdiTextBox& tb) {
     CloseClipboard();
 }
 
-void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
+void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb, const Gdiplus::RectF& parentClip) {
     float x = static_cast<float>(tb.rect.left);
     float y = static_cast<float>(tb.rect.top);
     float w = static_cast<float>(tb.rect.right - tb.rect.left);
     float h = static_cast<float>(tb.rect.bottom - tb.rect.top);
     if (w <= 2.0f || h <= 2.0f) return;
+
+    clamp_box_text(tb);
 
     Gdiplus::RectF box(x, y, w, h);
     bool showUrlErr = (tb.isUrl && s_urlErrorAlpha > 0.005f);
@@ -428,8 +453,13 @@ void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
     ensure_caret_visible(g, fTxt, box, tb);
 
     float padX = sf(8.0f);
-    Gdiplus::RectF clipR(x + sf(2.0f), y + sf(1.0f), std::max(4.0f, w - sf(4.0f)), std::max(4.0f, h - sf(2.0f)));
-    g.SetClip(clipR);
+    Gdiplus::RectF clipR(x + sf(1.5f), y + sf(1.5f),
+                         std::max(2.0f, w - sf(3.0f)),
+                         std::max(2.0f, h - sf(3.0f)));
+
+    Gdiplus::GraphicsState gs = g.Save();
+    g.IntersectClip(parentClip);
+    g.IntersectClip(clipR);
 
     Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
     configure_textbox_format(fmt);
@@ -461,17 +491,16 @@ void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
 
         if (b > a) {
             std::wstring selStr = tb.text.substr(a, b - a);
-            float x0 = baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, a);
-            float x1 = baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, b);
-            Gdiplus::StringFormat clipSelFmt(Gdiplus::StringFormat::GenericTypographic());
-            configure_textbox_format(clipSelFmt);
-            Gdiplus::RectF selClip(x0, y, std::max(1.0f, x1 - x0), h);
-            g.SetClip(selClip);
-            Gdiplus::SolidBrush brSelTxt(UiColor::DarkInk());
-            g.DrawString(selStr.c_str(), static_cast<INT>(selStr.size()), &fTxt,
-                         Gdiplus::RectF(x0, y, std::max(20.0f, (x1 - x0) + sf(8.0f)), h),
-                         &clipSelFmt, &brSelTxt);
-            g.SetClip(clipR);
+            float x0 = std::max(clipR.X, baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, a));
+            float x1 = std::min(clipR.GetRight(), baseX + caret_offset_in_box(g, fTxt, textLayout, tb.text, b));
+            if (x1 > x0) {
+                Gdiplus::GraphicsState selGs = g.Save();
+                g.IntersectClip(Gdiplus::RectF(x0, y, x1 - x0, h));
+                Gdiplus::SolidBrush brSelTxt(UiColor::DarkInk());
+                g.DrawString(selStr.c_str(), static_cast<INT>(selStr.size()), &fTxt,
+                             textLayout, &fmt, &brSelTxt);
+                g.Restore(selGs);
+            }
         }
     }
 
@@ -484,7 +513,7 @@ void draw_gdi_textbox(HWND hwnd, Gdiplus::Graphics& g, GdiTextBox& tb) {
         g.FillRectangle(&brCaret, cx, cy, sf(1.2f), ch);
     }
 
-    g.ResetClip();
+    g.Restore(gs);
     (void)hwnd;
 }
 
@@ -1158,7 +1187,8 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                         float rowsW = std::max(sf(40.0f), iw - sliderW - sliderGap);
 
                         Gdiplus::RectF listClipR(ix, listTop, rowsW, availH);
-                        g.SetClip(listClipR);
+                        Gdiplus::GraphicsState listGs = g.Save();
+                        g.IntersectClip(listClipR);
 
                         st->itemCount = 0;
                         int maxDraw = std::min(total, firstIdx + visibleRows + 2);
@@ -1222,7 +1252,7 @@ std::vector<std::wstring> show_track_picker_dialog(HWND owner,
                             ++st->itemCount;
                             (void)isFocused;
                         }
-                        g.ResetClip();
+                        g.Restore(listGs);
 
                         if (st->hasSlider) {
                             float trackX = ix + rowsW + sliderGap;
@@ -1391,29 +1421,31 @@ void apply_fetched_metadata_to_ui(MetaResult* res) {
     clear_preview_image();
     if (res->ok && !res->thumb_bytes.empty()) {
         s_previewImg = load_image_from_bytes(res->thumb_bytes, &s_previewStream);
-        s_previewFadeAlpha = 0.08f;
-        if (g_hwnd && IsWindow(g_hwnd)) {
-            SetTimer(g_hwnd, IDT_FETCH_PULSE, 16, nullptr);
-        }
+        s_previewFadeAlpha = 1.0f;
     }
 
-    if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        UpdateWindow(g_hwnd);
+    }
 }
 
 void maybe_show_track_picker_and_apply(MetaResult* res) {
-    if (!res->ok || res->track_variants.size() <= 1) {
+    bool hasTracks = (res->ok && res->track_variants.size() > 1);
+    std::wstring title = res->title.empty() ? AppText::UntitledVideo : res->title;
+    std::vector<TrackVariant> variants = res->track_variants;
+
+    apply_fetched_metadata_to_ui(res);
+    delete res;
+
+    if (!hasTracks) {
         s_selectedLangs.clear();
         s_selectedLangCode.clear();
-        apply_fetched_metadata_to_ui(res);
-        delete res;
         return;
     }
 
-    std::wstring title = res->title.empty() ? AppText::UntitledVideo : res->title;
-    std::vector<std::wstring> chosen = show_track_picker_dialog(g_hwnd, title, s_isAudioMode, res->track_variants, {});
-    apply_fetched_metadata_to_ui(res);
+    std::vector<std::wstring> chosen = show_track_picker_dialog(g_hwnd, title, s_isAudioMode, variants, {});
     apply_tracks_selection_to_ui(chosen);
-    delete res;
 }
 
 LRESULT CALLBACK TracksBtnSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -1626,6 +1658,7 @@ void browse_folder() {
                 PWSTR pszPath = nullptr;
                 if (SUCCEEDED(pItem->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
                     s_boxDir.text = pszPath;
+                    clamp_box_text(s_boxDir);
                     s_boxDir.caretPos = s_boxDir.text.size();
                     s_boxDir.selAnchor = s_boxDir.caretPos;
                     s_boxDir.scrollX = 0.0f;
@@ -1753,7 +1786,8 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             Gdiplus::RectF boxR(pad, pad, static_cast<float>(w) - pad * 2.0f, static_cast<float>(h) - pad * 2.0f);
             draw_flat_box(g, boxR, UiColor::Panel(), UiColor::Border(), true);
-            g.SetClip(boxR);
+            Gdiplus::GraphicsState boxGs = g.Save();
+            g.IntersectClip(boxR);
 
             Gdiplus::FontFamily ff(L"Segoe UI");
             Gdiplus::Font fTitle(&ff, 10.2f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
@@ -1885,7 +1919,7 @@ LRESULT CALLBACK TaskDetailsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 };
             }
 
-            g.ResetClip();
+            g.Restore(boxGs);
             BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
             SelectObject(memDC, oldBmp);
             DeleteObject(memBmp);
@@ -2227,265 +2261,278 @@ void paint_window(HWND hwnd) {
         snapshot = g_tasks;
     }
 
-    g.SetClip(leftPanelR);
-    std::wstring qHdr = std::wstring(AppText::QueueHeaderPrefix) + std::to_wstring(snapshot.size()) + L")";
-    g.DrawString(qHdr.c_str(), -1, &fHeader, Gdiplus::RectF(pad + sf(12.0f), pad + sf(10.0f), leftW - sf(24.0f), sf(20.0f)),
-                 &singleLine, &brHeader);
+    {
+        Gdiplus::GraphicsState leftGs = g.Save();
+        g.IntersectClip(leftPanelR);
+        std::wstring qHdr = std::wstring(AppText::QueueHeaderPrefix) + std::to_wstring(snapshot.size()) + L")";
+        g.DrawString(qHdr.c_str(), -1, &fHeader, Gdiplus::RectF(pad + sf(12.0f), pad + sf(10.0f), leftW - sf(24.0f), sf(20.0f)),
+                     &singleLine, &brHeader);
 
-    if (snapshot.empty()) {
-        Gdiplus::RectF emptyRect(pad + sf(12.0f), pad + sf(36.0f), leftW - sf(24.0f), sf(22.0f));
-        g.DrawString(AppText::QueueEmptyText, -1, &fItemMeta, emptyRect, &singleLine, &brSub);
-    } else {
-        float rowTop = pad + sf(34.0f);
-        float rowH = sf(66.0f);
-        float rowGap = sf(7.0f);
-        std::lock_guard<std::mutex> lk(g_queueMutex);
+        if (snapshot.empty()) {
+            Gdiplus::RectF emptyRect(pad + sf(12.0f), pad + sf(36.0f), leftW - sf(24.0f), sf(22.0f));
+            g.DrawString(AppText::QueueEmptyText, -1, &fItemMeta, emptyRect, &singleLine, &brSub);
+        } else {
+            float rowTop = pad + sf(34.0f);
+            float rowH = sf(66.0f);
+            float rowGap = sf(7.0f);
+            std::lock_guard<std::mutex> lk(g_queueMutex);
 
-        for (size_t i = 0; i < g_tasks.size(); ++i) {
-            float y = rowTop + static_cast<float>(i) * (rowH + rowGap);
-            if (y + rowH > pad + panelH - sf(10.0f)) {
-                g_tasks[i].cardRect = RECT{0, 0, 0, 0};
-                g_tasks[i].closeRect = RECT{0, 0, 0, 0};
-                continue;
+            for (size_t i = 0; i < g_tasks.size(); ++i) {
+                float y = rowTop + static_cast<float>(i) * (rowH + rowGap);
+                if (y + rowH > pad + panelH - sf(10.0f)) {
+                    g_tasks[i].cardRect = RECT{0, 0, 0, 0};
+                    g_tasks[i].closeRect = RECT{0, 0, 0, 0};
+                    continue;
+                }
+
+                auto& t = g_tasks[i];
+                Gdiplus::RectF rCard(pad + sf(10.0f), y, leftW - sf(20.0f), rowH);
+                t.cardRect = RECT{
+                    static_cast<LONG>(rCard.X),
+                    static_cast<LONG>(rCard.Y),
+                    static_cast<LONG>(rCard.GetRight()),
+                    static_cast<LONG>(rCard.GetBottom())
+                };
+
+                draw_flat_box(g, rCard, UiColor::Card(), UiColor::Border(), true);
+                Gdiplus::GraphicsState cardGs = g.Save();
+                g.IntersectClip(rCard);
+
+                float lx = rCard.X + sf(10.0f);
+                float rx = rCard.GetRight() - sf(10.0f);
+                float closeSize = sf(18.0f);
+                Gdiplus::RectF rClose(rx - closeSize, y + sf(5.0f), closeSize, closeSize);
+                t.closeRect = RECT{
+                    static_cast<LONG>(rClose.X),
+                    static_cast<LONG>(rClose.Y),
+                    static_cast<LONG>(rClose.GetRight()),
+                    static_cast<LONG>(rClose.GetBottom())
+                };
+
+                draw_flat_box(g, rClose, UiColor::BtnIdle(), UiColor::Border(), true);
+                float cx = rClose.X + rClose.Width * 0.5f;
+                float cy = rClose.Y + rClose.Height * 0.5f;
+                float arm = std::min(rClose.Width, rClose.Height) * 0.24f;
+                auto prevSmooth = g.GetSmoothingMode();
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::Pen xPen(UiColor::TextMain(), sf(1.4f));
+                xPen.SetStartCap(Gdiplus::LineCapRound);
+                xPen.SetEndCap(Gdiplus::LineCapRound);
+                g.DrawLine(&xPen, cx - arm, cy - arm, cx + arm, cy + arm);
+                g.DrawLine(&xPen, cx + arm, cy - arm, cx - arm, cy + arm);
+                g.SetSmoothingMode(prevSmooth);
+
+                float pctW = sf(48.0f);
+                float pctRight = rClose.X - sf(6.0f);
+
+                std::wstring uiTitle = flatten_single_line(t.title);
+                std::wstring headLine = L"[" + t.kindLabel + L"]  " + uiTitle;
+                float titleW = std::max(sf(20.0f), pctRight - pctW - lx - sf(4.0f));
+                Gdiplus::RectF tRect(lx, y + sf(5.0f), titleW, sf(18.0f));
+                bool qTitleClipped = is_text_clipped(g, headLine, fItemTitle, tRect, singleLine);
+                g.DrawString(headLine.c_str(), -1, &fItemTitle, tRect, &singleLine, &brWhite);
+                RECT qTitleHit{
+                    static_cast<LONG>(tRect.X),
+                    static_cast<LONG>(tRect.Y),
+                    static_cast<LONG>(tRect.GetRight()),
+                    static_cast<LONG>(tRect.GetBottom())
+                };
+                s_tips.register_zone(1000 + t.id, qTitleHit, uiTitle, qTitleClipped);
+
+                std::wstring pctStr = std::to_wstring(t.percent) + L"%";
+                Gdiplus::StringFormat rightFmt;
+                rightFmt.SetAlignment(Gdiplus::StringAlignmentFar);
+                rightFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+                Gdiplus::SolidBrush* pctBrush = (t.state == TaskState::Error) ? &brErr : &brOk;
+                g.DrawString(pctStr.c_str(), -1, &fPct, Gdiplus::RectF(pctRight - pctW, y + sf(4.0f), pctW, sf(18.0f)), &rightFmt, pctBrush);
+
+                std::wstring uiStatus = flatten_single_line(t.status);
+                Gdiplus::RectF sRect(lx, y + sf(25.0f), std::max(sf(20.0f), rx - lx), sf(16.0f));
+                bool qStatusClipped = is_text_clipped(g, uiStatus, fItemMeta, sRect, singleLine);
+                g.DrawString(uiStatus.c_str(), -1, &fItemMeta, sRect, &singleLine, &brSub);
+                RECT qStatusHit{
+                    static_cast<LONG>(sRect.X),
+                    static_cast<LONG>(sRect.Y),
+                    static_cast<LONG>(sRect.GetRight()),
+                    static_cast<LONG>(sRect.GetBottom())
+                };
+                s_tips.register_zone(2000 + t.id, qStatusHit, uiStatus, qStatusClipped);
+
+                float bX = lx;
+                float bY = y + sf(48.0f);
+                float bW = std::max(sf(20.0f), rx - lx);
+                float bH = sf(6.0f);
+
+                Gdiplus::SolidBrush barBg(UiColor::SlotBg());
+                g.FillRectangle(&barBg, bX, bY, bW, bH);
+
+                if (t.percent > 0) {
+                    float fW = std::max(sf(4.0f), bW * (static_cast<float>(t.percent) / 100.0f));
+                    fW = std::min(fW, bW);
+                    Gdiplus::Color barCol = (t.state == TaskState::Error) ? UiColor::ErrorRed() : UiColor::Accent();
+                    Gdiplus::SolidBrush fillBrush(barCol);
+                    g.FillRectangle(&fillBrush, bX, bY, fW, bH);
+                }
+
+                g.Restore(cardGs);
             }
+        }
+        g.Restore(leftGs);
+    }
 
-            auto& t = g_tasks[i];
-            Gdiplus::RectF rCard(pad + sf(10.0f), y, leftW - sf(20.0f), rowH);
-            t.cardRect = RECT{
-                static_cast<LONG>(rCard.X),
-                static_cast<LONG>(rCard.Y),
-                static_cast<LONG>(rCard.GetRight()),
-                static_cast<LONG>(rCard.GetBottom())
-            };
+    {
+        Gdiplus::GraphicsState b1Gs = g.Save();
+        g.IntersectClip(b1R);
+        draw_gdi_textbox(hwnd, g, s_boxUrl, b1R);
 
-            draw_flat_box(g, rCard, UiColor::Card(), UiColor::Border(), true);
-            g.SetClip(rCard);
+        if (s_urlErrorAlpha > 0.005f && !s_urlErrorText.empty()) {
+            BYTE alphaByte = static_cast<BYTE>(std::clamp(std::lround(s_urlErrorAlpha * 255.0f), 0L, 255L));
+            Gdiplus::Color baseErr = UiColor::ErrorRed();
+            Gdiplus::SolidBrush animTxtBrush(Gdiplus::Color(alphaByte, baseErr.GetR(), baseErr.GetG(), baseErr.GetB()));
+            Gdiplus::RectF errTxtR(
+                static_cast<float>(s_boxUrl.rect.left),
+                static_cast<float>(s_boxUrl.rect.bottom) + sf(1.0f),
+                static_cast<float>(s_boxUrl.rect.right - s_boxUrl.rect.left),
+                sf(14.0f)
+            );
+            g.DrawString(s_urlErrorText.c_str(), -1, &fItemMeta, errTxtR, &singleLine, &animTxtBrush);
+        }
 
-            float lx = rCard.X + sf(10.0f);
-            float rx = rCard.GetRight() - sf(10.0f);
-            float closeSize = sf(18.0f);
-            Gdiplus::RectF rClose(rx - closeSize, y + sf(5.0f), closeSize, closeSize);
-            t.closeRect = RECT{
-                static_cast<LONG>(rClose.X),
-                static_cast<LONG>(rClose.Y),
-                static_cast<LONG>(rClose.GetRight()),
-                static_cast<LONG>(rClose.GetBottom())
-            };
+        float infoY = static_cast<float>(m.b1Top) + sf(60.0f);
+        float thumbW = sf(122.0f);
+        float thumbH = sf(94.0f);
+        Gdiplus::RectF thumbRect(static_cast<float>(m.innerX), infoY, thumbW, thumbH);
+        draw_flat_box(g, thumbRect, UiColor::SlotBg(), UiColor::Border(), true);
 
-            draw_flat_box(g, rClose, UiColor::BtnIdle(), UiColor::Border(), true);
-            float cx = rClose.X + rClose.Width * 0.5f;
-            float cy = rClose.Y + rClose.Height * 0.5f;
-            float arm = std::min(rClose.Width, rClose.Height) * 0.24f;
-            auto prevSmooth = g.GetSmoothingMode();
+        bool fetchingNow = g_fetchingMeta.load() || s_finishingFetchAnim;
+        if (s_previewImg && s_previewImg->GetLastStatus() == Gdiplus::Ok) {
+            draw_preview_smooth(g, s_previewImg, thumbRect, s_previewFadeAlpha);
+        } else if (fetchingNow) {
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            Gdiplus::Pen xPen(UiColor::TextMain(), sf(1.4f));
-            xPen.SetStartCap(Gdiplus::LineCapRound);
-            xPen.SetEndCap(Gdiplus::LineCapRound);
-            g.DrawLine(&xPen, cx - arm, cy - arm, cx + arm, cy + arm);
-            g.DrawLine(&xPen, cx + arm, cy - arm, cx - arm, cy + arm);
-            g.SetSmoothingMode(prevSmooth);
+            float diam = std::min(thumbRect.Width, thumbRect.Height) * 0.56f;
+            float cx = thumbRect.X + thumbRect.Width * 0.5f;
+            float cy = thumbRect.Y + thumbRect.Height * 0.5f;
+            float r = diam * 0.5f;
+            float penW = sf(3.2f);
 
-            float pctW = sf(48.0f);
-            float pctRight = rClose.X - sf(6.0f);
+            Gdiplus::RectF arcBox(cx - r, cy - r, diam, diam);
+            Gdiplus::Pen trackPen(UiColor::Border(), penW);
+            g.DrawEllipse(&trackPen, arcBox);
 
-            std::wstring uiTitle = flatten_single_line(t.title);
-            std::wstring headLine = L"[" + t.kindLabel + L"]  " + uiTitle;
-            float titleW = std::max(sf(20.0f), pctRight - pctW - lx - sf(4.0f));
-            Gdiplus::RectF tRect(lx, y + sf(5.0f), titleW, sf(18.0f));
-            bool qTitleClipped = is_text_clipped(g, headLine, fItemTitle, tRect, singleLine);
-            g.DrawString(headLine.c_str(), -1, &fItemTitle, tRect, &singleLine, &brWhite);
-            RECT qTitleHit{
-                static_cast<LONG>(tRect.X),
-                static_cast<LONG>(tRect.Y),
-                static_cast<LONG>(tRect.GetRight()),
-                static_cast<LONG>(tRect.GetBottom())
-            };
-            s_tips.register_zone(1000 + t.id, qTitleHit, uiTitle, qTitleClipped);
-
-            std::wstring pctStr = std::to_wstring(t.percent) + L"%";
-            Gdiplus::StringFormat rightFmt;
-            rightFmt.SetAlignment(Gdiplus::StringAlignmentFar);
-            rightFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-            Gdiplus::SolidBrush* pctBrush = (t.state == TaskState::Error) ? &brErr : &brOk;
-            g.DrawString(pctStr.c_str(), -1, &fPct, Gdiplus::RectF(pctRight - pctW, y + sf(4.0f), pctW, sf(18.0f)), &rightFmt, pctBrush);
-
-            std::wstring uiStatus = flatten_single_line(t.status);
-            Gdiplus::RectF sRect(lx, y + sf(25.0f), std::max(sf(20.0f), rx - lx), sf(16.0f));
-            bool qStatusClipped = is_text_clipped(g, uiStatus, fItemMeta, sRect, singleLine);
-            g.DrawString(uiStatus.c_str(), -1, &fItemMeta, sRect, &singleLine, &brSub);
-            RECT qStatusHit{
-                static_cast<LONG>(sRect.X),
-                static_cast<LONG>(sRect.Y),
-                static_cast<LONG>(sRect.GetRight()),
-                static_cast<LONG>(sRect.GetBottom())
-            };
-            s_tips.register_zone(2000 + t.id, qStatusHit, uiStatus, qStatusClipped);
-
-            float bX = lx;
-            float bY = y + sf(48.0f);
-            float bW = std::max(sf(20.0f), rx - lx);
-            float bH = sf(6.0f);
-
-            Gdiplus::SolidBrush barBg(UiColor::SlotBg());
-            g.FillRectangle(&barBg, bX, bY, bW, bH);
-
-            if (t.percent > 0) {
-                float fW = std::max(sf(4.0f), bW * (static_cast<float>(t.percent) / 100.0f));
-                fW = std::min(fW, bW);
-                Gdiplus::Color barCol = (t.state == TaskState::Error) ? UiColor::ErrorRed() : UiColor::Accent();
-                Gdiplus::SolidBrush fillBrush(barCol);
-                g.FillRectangle(&fillBrush, bX, bY, fW, bH);
+            float clampedPct = std::clamp(s_smoothFetchPct, 0.0f, 100.0f);
+            float sweepAngle = (clampedPct / 100.0f) * 360.0f;
+            if (sweepAngle > 0.5f) {
+                Gdiplus::Pen spinPen(UiColor::Accent(), penW);
+                spinPen.SetStartCap(Gdiplus::LineCapRound);
+                spinPen.SetEndCap(Gdiplus::LineCapRound);
+                g.DrawArc(&spinPen, arcBox, -90.0f, sweepAngle);
             }
 
-            g.SetClip(leftPanelR);
-        }
-    }
-    g.ResetClip();
-
-    g.SetClip(b1R);
-    draw_gdi_textbox(hwnd, g, s_boxUrl);
-
-    if (s_urlErrorAlpha > 0.005f && !s_urlErrorText.empty()) {
-        BYTE alphaByte = static_cast<BYTE>(std::clamp(std::lround(s_urlErrorAlpha * 255.0f), 0L, 255L));
-        Gdiplus::Color baseErr = UiColor::ErrorRed();
-        Gdiplus::SolidBrush animTxtBrush(Gdiplus::Color(alphaByte, baseErr.GetR(), baseErr.GetG(), baseErr.GetB()));
-        Gdiplus::RectF errTxtR(
-            static_cast<float>(s_boxUrl.rect.left),
-            static_cast<float>(s_boxUrl.rect.bottom) + sf(1.0f),
-            static_cast<float>(s_boxUrl.rect.right - s_boxUrl.rect.left),
-            sf(14.0f)
-        );
-        g.DrawString(s_urlErrorText.c_str(), -1, &fItemMeta, errTxtR, &singleLine, &animTxtBrush);
-    }
-
-    float infoY = static_cast<float>(m.b1Top) + sf(60.0f);
-    float thumbW = sf(122.0f);
-    float thumbH = sf(94.0f);
-    Gdiplus::RectF thumbRect(static_cast<float>(m.innerX), infoY, thumbW, thumbH);
-    draw_flat_box(g, thumbRect, UiColor::SlotBg(), UiColor::Border(), true);
-
-    bool fetchingNow = g_fetchingMeta.load() || s_finishingFetchAnim;
-    if (s_previewImg && s_previewImg->GetLastStatus() == Gdiplus::Ok) {
-        draw_preview_smooth(g, s_previewImg, thumbRect, s_previewFadeAlpha);
-    } else if (fetchingNow) {
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        float diam = std::min(thumbRect.Width, thumbRect.Height) * 0.56f;
-        float cx = thumbRect.X + thumbRect.Width * 0.5f;
-        float cy = thumbRect.Y + thumbRect.Height * 0.5f;
-        float r = diam * 0.5f;
-        float penW = sf(3.2f);
-
-        Gdiplus::RectF arcBox(cx - r, cy - r, diam, diam);
-        Gdiplus::Pen trackPen(UiColor::Border(), penW);
-        g.DrawEllipse(&trackPen, arcBox);
-
-        float clampedPct = std::clamp(s_smoothFetchPct, 0.0f, 100.0f);
-        float sweepAngle = (clampedPct / 100.0f) * 360.0f;
-        if (sweepAngle > 0.5f) {
-            Gdiplus::Pen spinPen(UiColor::Accent(), penW);
-            spinPen.SetStartCap(Gdiplus::LineCapRound);
-            spinPen.SetEndCap(Gdiplus::LineCapRound);
-            g.DrawArc(&spinPen, arcBox, -90.0f, sweepAngle);
+            int shownPct = static_cast<int>(std::lround(clampedPct));
+            std::wstring pctText = std::to_wstring(std::clamp(shownPct, 0, 100)) + L"%";
+            Gdiplus::StringFormat sfCenter;
+            sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            g.DrawString(pctText.c_str(), -1, &fBadge, arcBox, &sfCenter, &brWhite);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+        } else {
+            Gdiplus::StringFormat sfCenter;
+            sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            g.DrawString(AppText::ThumbnailPlaceholder, -1, &fBadge, thumbRect, &sfCenter, &brSub);
         }
 
-        int shownPct = static_cast<int>(std::lround(clampedPct));
-        std::wstring pctText = std::to_wstring(std::clamp(shownPct, 0, 100)) + L"%";
-        Gdiplus::StringFormat sfCenter;
-        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        g.DrawString(pctText.c_str(), -1, &fBadge, arcBox, &sfCenter, &brWhite);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
-    } else {
-        Gdiplus::StringFormat sfCenter;
-        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-        g.DrawString(AppText::ThumbnailPlaceholder, -1, &fBadge, thumbRect, &sfCenter, &brSub);
-    }
+        float metaX = thumbRect.GetRight() + sf(10.0f);
+        float metaRight = static_cast<float>(m.innerX + m.innerW);
+        float metaW = std::max(sf(30.0f), metaRight - metaX);
 
-    float metaX = thumbRect.GetRight() + sf(10.0f);
-    float metaRight = static_cast<float>(m.innerX + m.innerW);
-    float metaW = std::max(sf(30.0f), metaRight - metaX);
-
-    Gdiplus::RectF platRectF(metaX, infoY + sf(2.0f), metaW, sf(16.0f));
-    bool platClipped = is_text_clipped(g, s_metaPlatform, fBadge, platRectF, singleLine);
-    g.DrawString(s_metaPlatform.c_str(), -1, &fBadge, platRectF, &singleLine, &brAccent);
-    RECT platRc{
-        static_cast<LONG>(platRectF.X),
-        static_cast<LONG>(platRectF.Y),
-        static_cast<LONG>(platRectF.GetRight()),
-        static_cast<LONG>(platRectF.GetBottom())
-    };
-    std::wstring shortSource = s_metaPlatform;
-    if (shortSource.find(L"://") != std::wstring::npos) {
-        size_t p = shortSource.rfind(L": ");
-        if (p != std::wstring::npos) {
-            shortSource = shortSource.substr(0, p + 2) + AppText::LinkShort;
+        Gdiplus::RectF platRectF(metaX, infoY + sf(2.0f), metaW, sf(16.0f));
+        bool platClipped = is_text_clipped(g, s_metaPlatform, fBadge, platRectF, singleLine);
+        g.DrawString(s_metaPlatform.c_str(), -1, &fBadge, platRectF, &singleLine, &brAccent);
+        RECT platRc{
+            static_cast<LONG>(platRectF.X),
+            static_cast<LONG>(platRectF.Y),
+            static_cast<LONG>(platRectF.GetRight()),
+            static_cast<LONG>(platRectF.GetBottom())
+        };
+        std::wstring shortSource = s_metaPlatform;
+        if (shortSource.find(L"://") != std::wstring::npos) {
+            size_t p = shortSource.rfind(L": ");
+            if (p != std::wstring::npos) {
+                shortSource = shortSource.substr(0, p + 2) + AppText::LinkShort;
+            }
         }
+        s_tips.register_zone(1, platRc, shortSource, platClipped);
+
+        Gdiplus::RectF titleRectF(metaX, infoY + sf(20.0f), metaW, sf(36.0f));
+        bool titleClipped = is_text_clipped(g, s_metaTitle, fTitle, titleRectF, titleWrap);
+        g.DrawString(s_metaTitle.c_str(), -1, &fTitle, titleRectF, &titleWrap, &brWhite);
+        RECT titleRc{
+            static_cast<LONG>(titleRectF.X),
+            static_cast<LONG>(titleRectF.Y),
+            static_cast<LONG>(titleRectF.GetRight()),
+            static_cast<LONG>(titleRectF.GetBottom())
+        };
+        s_tips.register_zone(2, titleRc, s_metaTitle, titleClipped);
+
+        float durW = sf(136.0f);
+        float gapDur = sf(8.0f);
+        float authW = std::max(sf(30.0f), metaW - durW - gapDur);
+
+        Gdiplus::RectF authRectF(metaX, infoY + sf(62.0f), authW, sf(20.0f));
+        bool authorClipped = is_text_clipped(g, s_metaAuthor, fSub, authRectF, singleLine);
+        g.DrawString(s_metaAuthor.c_str(), -1, &fSub, authRectF, &singleLine, &brSub);
+        RECT authRc{
+            static_cast<LONG>(authRectF.X),
+            static_cast<LONG>(authRectF.Y),
+            static_cast<LONG>(authRectF.GetRight()),
+            static_cast<LONG>(authRectF.GetBottom())
+        };
+        s_tips.register_zone(3, authRc, s_metaAuthor, authorClipped);
+
+        std::wstring durLabeled = std::wstring(AppText::DurationPrefix) + s_metaDuration;
+
+        Gdiplus::StringFormat durFmt;
+        durFmt.SetAlignment(Gdiplus::StringAlignmentFar);
+        durFmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        durFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        g.DrawString(durLabeled.c_str(), -1, &fSub,
+                     Gdiplus::RectF(metaX + authW + gapDur, infoY + sf(62.0f), durW, sf(20.0f)), &durFmt, &brSub);
+        g.Restore(b1Gs);
     }
-    s_tips.register_zone(1, platRc, shortSource, platClipped);
 
-    Gdiplus::RectF titleRectF(metaX, infoY + sf(20.0f), metaW, sf(36.0f));
-    bool titleClipped = is_text_clipped(g, s_metaTitle, fTitle, titleRectF, titleWrap);
-    g.DrawString(s_metaTitle.c_str(), -1, &fTitle, titleRectF, &titleWrap, &brWhite);
-    RECT titleRc{
-        static_cast<LONG>(titleRectF.X),
-        static_cast<LONG>(titleRectF.Y),
-        static_cast<LONG>(titleRectF.GetRight()),
-        static_cast<LONG>(titleRectF.GetBottom())
-    };
-    s_tips.register_zone(2, titleRc, s_metaTitle, titleClipped);
+    {
+        Gdiplus::GraphicsState b2Gs = g.Save();
+        g.IntersectClip(b2R);
+        Gdiplus::RectF fmtBtnR = child_window_rect_f(hwnd, s_btnFormat);
+        Gdiplus::RectF qualBtnR = child_window_rect_f(hwnd, s_btnQuality);
+        float lblY = static_cast<float>(m.b2Top) + sf(42.0f);
 
-    float durW = sf(136.0f);
-    float gapDur = sf(8.0f);
-    float authW = std::max(sf(30.0f), metaW - durW - gapDur);
+        Gdiplus::Font fFieldLbl(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
+        const wchar_t* fmtLblText = s_isAudioMode ? AppText::AudioFormatLbl : AppText::VideoFormatLbl;
+        const wchar_t* qualLblText = s_isAudioMode ? AppText::AudioQualityLbl : AppText::VideoQualityLbl;
 
-    Gdiplus::RectF authRectF(metaX, infoY + sf(62.0f), authW, sf(20.0f));
-    bool authorClipped = is_text_clipped(g, s_metaAuthor, fSub, authRectF, singleLine);
-    g.DrawString(s_metaAuthor.c_str(), -1, &fSub, authRectF, &singleLine, &brSub);
-    RECT authRc{
-        static_cast<LONG>(authRectF.X),
-        static_cast<LONG>(authRectF.Y),
-        static_cast<LONG>(authRectF.GetRight()),
-        static_cast<LONG>(authRectF.GetBottom())
-    };
-    s_tips.register_zone(3, authRc, s_metaAuthor, authorClipped);
-
-    std::wstring durLabeled = std::wstring(AppText::DurationPrefix) + s_metaDuration;
-
-    Gdiplus::StringFormat durFmt;
-    durFmt.SetAlignment(Gdiplus::StringAlignmentFar);
-    durFmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-    durFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-    g.DrawString(durLabeled.c_str(), -1, &fSub,
-                 Gdiplus::RectF(metaX + authW + gapDur, infoY + sf(62.0f), durW, sf(20.0f)), &durFmt, &brSub);
-    g.ResetClip();
-
-    g.SetClip(b2R);
-    Gdiplus::RectF fmtBtnR = child_window_rect_f(hwnd, s_btnFormat);
-    Gdiplus::RectF qualBtnR = child_window_rect_f(hwnd, s_btnQuality);
-    float lblY = static_cast<float>(m.b2Top) + sf(42.0f);
-
-    Gdiplus::Font fFieldLbl(&ff, UiMetrics::GdiFontRadioPt, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
-    const wchar_t* fmtLblText = s_isAudioMode ? AppText::AudioFormatLbl : AppText::VideoFormatLbl;
-    const wchar_t* qualLblText = s_isAudioMode ? AppText::AudioQualityLbl : AppText::VideoQualityLbl;
-
-    if (fmtBtnR.Width > 1.0f) {
-        g.DrawString(fmtLblText, -1, &fFieldLbl,
-                     Gdiplus::RectF(fmtBtnR.X, lblY, fmtBtnR.Width, sf(17.0f)),
-                     &singleLine, &brSub);
+        if (fmtBtnR.Width > 1.0f) {
+            g.DrawString(fmtLblText, -1, &fFieldLbl,
+                         Gdiplus::RectF(fmtBtnR.X, lblY, fmtBtnR.Width, sf(17.0f)),
+                         &singleLine, &brSub);
+        }
+        if (qualBtnR.Width > 1.0f) {
+            g.DrawString(qualLblText, -1, &fFieldLbl,
+                         Gdiplus::RectF(qualBtnR.X, lblY, qualBtnR.Width, sf(17.0f)),
+                         &singleLine, &brSub);
+        }
+        g.Restore(b2Gs);
     }
-    if (qualBtnR.Width > 1.0f) {
-        g.DrawString(qualLblText, -1, &fFieldLbl,
-                     Gdiplus::RectF(qualBtnR.X, lblY, qualBtnR.Width, sf(17.0f)),
-                     &singleLine, &brSub);
-    }
-    g.ResetClip();
 
-    g.SetClip(b3R);
-    draw_gdi_textbox(hwnd, g, s_boxDir);
-    g.ResetClip();
+    {
+        Gdiplus::GraphicsState b3Gs = g.Save();
+        g.IntersectClip(b3R);
+        draw_gdi_textbox(hwnd, g, s_boxDir, b3R);
+        g.Restore(b3Gs);
+    }
 
     BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY);
     SelectObject(memDC, oldBmp);
@@ -2621,6 +2668,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             s_boxUrl.placeholder = AppText::UrlPlaceholder;
             s_boxUrl.isUrl = true;
             s_boxDir.text = default_save_dir();
+            clamp_box_text(s_boxDir);
             s_boxDir.caretPos = s_boxDir.text.size();
             s_boxDir.selAnchor = s_boxDir.caretPos;
             s_boxDir.isUrl = false;
